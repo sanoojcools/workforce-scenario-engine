@@ -1,48 +1,45 @@
-# 🔒 Security & Privacy - Workforce Scenario Engine v5.0
+# Security & Privacy — Workforce Scenario Engine
 
-### Philosophy: Privacy First, Demo Synthetic
+## Philosophy: privacy first, synthetic demo
 
-**1. Demo Data Only**
-- Default dataset is 100% synthetic: 500 employees (EMP_0001 etc), generated with numpy
-- No real names, emails, or real salaries. Salary in Lakhs is randomized.
-- Tenure, performance, readiness distributions are realistic but fake.
+**1. Demo data only**
+- The default dataset is synthetic: 500 employees (`EMP_0001` …), generated with a seeded NumPy Generator.
+- There are no real names, emails, or real salaries. Salary in lakhs is randomized.
 
-**2. Do NOT Upload Real PII**
-- We explicitly warn in UI: "Do not upload real PII (names, emails)"
-- If you must upload, anonymize first: replace names with IDs, emails removed.
-- App expects: level, department, tenure_months, performance_rating, salary_lakhs, promotion_readiness
-- Optional revenue_per_fte_lakh is aggregated, not personal.
+**2. Do not upload real PII**
+- The UI warns against uploading real PII.
+- If a file must be uploaded, anonymize it first.
+- Required columns: `level`, `department`, `tenure_months`, `performance_rating`, `salary_lakhs`, `promotion_readiness`.
 
-**3. No Server-Side Storage**
-- Streamlit is stateless: data lives in session memory, resets on refresh / browser close
-- No database, no S3, no logging of uploaded CSVs
-- We never store employee_id beyond session
+**3. No server-side storage**
+- Streamlit session memory holds the working roster.
+- There is no database, object store, or upload log in this repository.
 
-**4. API Keys**
-- KIMI_API_KEY / ANTHROPIC_API_KEY stored in Streamlit secrets (`.streamlit/secrets.toml`), never in code
-- UI shows generic "AI co-pilot offline" if key missing, never leaks key names
-- Code: `st.secrets.get("KIMI_API_KEY","")` with fallback check
+**4. No LLM API keys**
+- This version does not call an LLM and does not read Anthropic, OpenAI, or other model API keys.
+- `requirements.txt` does not include unused LLM SDKs.
 
-**5. New v5.0 Data Added**
-- Feature 1 adds `compa_ratio`, `is_regrettable`, `attrition_probability` - all derived, not PII
-- Feature 2 adds `revenue_per_fte_lakh` - aggregated revenue assumption, not salary
-- Feature 5 Pareto results are in-memory DataFrame, not persisted
+**5. Derived fields**
+- Survival features (`weibull_hazard`, `attrition_probability`, `compa_ratio`, `is_regrettable`) are computed in-session.
+- Pareto and Monte Carlo results stay in memory.
 
-**6. File Limits**
-- `MAX_UPLOAD_MB = 10` enforced in `validate_csv()`
-- Required cols check: level, department, tenure_months, performance_rating, salary_lakhs, promotion_readiness
+**6. File limits**
+- `MAX_UPLOAD_MB = 10` is enforced in `validate_csv()`.
+- Missing required columns, empty files, non-numeric salary/tenure, and oversized uploads return a user-facing error.
 
-**7. Open Source Transparency**
-- All 18 assumptions documented in app expander with impact if false
-- Monte Carlo seed centralized via RANDOM_SEED_BASE
-- Code is MIT, auditable on GitHub
+**7. Open source transparency**
+- Assumptions and equations are documented in the in-app **Assumptions & Methodology** panel.
+- Simulations use a user-configurable seed via `numpy.random.default_rng(seed)`.
+- Code is MIT licensed.
 
-**8. What We DON'T Do**
+**8. What this app does not do**
 - No tracking cookies
 - No external analytics
 - No email collection
-- No employee data sent to LLM (LLM only gets aggregated baseline_summary, not individual rows)
+- No employee rows sent to an LLM
 
-**If you are a CHRO evaluating:** Run locally (`streamlit run app.py`) behind VPN for full control. Synthetic demo is safe for public Streamlit Cloud.
+Run locally (`streamlit run app.py`) if you need the process behind a VPN. The public Streamlit demo, when enabled, uses synthetic data only. Streamlit Cloud public visibility is toggled in the owner's Streamlit Cloud settings.
 
-Report security issues: Open a GitHub issue (do not include real data).
+Live demo URL: https://sanoojcools-workforce-scenario-engine-app-2lrssf.streamlit.app
+
+Report security issues: open a GitHub issue and do not include real employee data.

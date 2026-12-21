@@ -1,62 +1,50 @@
-# Business Case - Workforce Scenario Engine v5.0
+# Business Case — Workforce Scenario Engine
 
-### Problem
-1. CHROs rebuild Excel headcount models for 2 days every time Finance asks what-if. Answers are single-point, no confidence.
-2. Finance plans are unconstrained: "Hire 120 in 90 days" with 5 recruiters is mathematically impossible, but no tool shows it.
-3. Retention budgets (₹ crores) are allocated with zero ROI math.
-4. Scenario planning is manual: 3 scenarios vs 300 possible.
+## Problem
 
-Result: Board loses confidence, CoV (Cost of Vacancy) bleeds revenue, regrettable attrition.
+1. Headcount models are rebuilt as single-point estimates whenever Finance asks for a what-if. They rarely show a confidence band.
+2. Hiring plans are often unconstrained: a target such as "hire 120 in 90 days" can exceed recruiter capacity, but the gap is invisible until offers slip.
+3. Retention budgets are frequently allocated without an explicit save-rate and cost-of-vacancy calculation.
+4. Scenario planning is usually three hand-built cases rather than a searchable set of feasible plans.
 
-### Solution v5.0: Three Engines, Not One Calculator
+The result is weak board confidence, vacancy cost, and regrettable attrition.
 
-**Engine 1 - Causal Survival Attrition (Feature 1):**
-- Weibull + Cox hazard model, not flat 15%
-- Includes compa-ratio, tenure curve, cascade contagion
-- Output: Ranked flight risk + regrettable flag + retention ROI optimizer
-- HR Value: "Spend ₹12L on 8 Critical regrettable saves ₹45L net, ROI 275%"
+## Solution: three engines, one simulator
 
-**Engine 2 - Talent Supply Chain (Feature 2):**
-- Models hiring as M/M/c queue: max_hires = recruiters * reqs * accept_rate
-- Tracks unfilled, effective HC (ramped), CoV
-- Output: Breach alerts, Hires vs Unfilled bar, Headcount vs Capacity-Constrained trajectory
-- CFO Value: "Aggressive plan leaves 42 roles unfilled = ₹3.2Cr CoV lost. Need 3 more recruiters."
+**Engine 1 — Weibull survival attrition**
+- 12-month leave probability from Weibull survival, adjusted with documented Cox-style hazard ratios.
+- Factors: performance, tenure band, department, level, compa-ratio, promotion readiness.
+- Gender is not used.
+- Output: ranked flight risk, regrettable flag, retention ROI.
 
-**Engine 3 - Pareto Autonomous Architect (Feature 5):**
-- Runs 50-500 trials across hires, attrition, promo, inflation, recruiters
-- Multi-objective optimization: min Cost, max HC, min Risk%
-- Output: Pareto frontier (black stars) - 73 optimal plans out of 200 in demo, top 5 table
-- CEO Value: "Here are ALL efficient plans under ₹210Cr that hit 600 HC. Cheapest uses hiring freeze in Sales."
+**Engine 2 — Talent supply chain**
+- Monthly hiring capacity = `floor(recruiters × reqs per recruiter × offer accept rate)`.
+- Unfilled demand carries forward as open backlog.
+- Cost of vacancy accrues while roles remain open.
+- Output: backlog trajectory, effective (ramped) headcount, annual payroll and monthly run-rate.
 
-### ROI
+**Engine 3 — Pareto search + Monte Carlo**
+- Seeded Pareto trials over hires, attrition, promotion, inflation, and recruiters.
+- 1,000-run Monte Carlo with a P10/P50/P90 headcount fan.
+- Executive presets (Status Quo / Growth / Cost Optimization) plus a side-by-side comparison table.
 
-**Time:** 95% saved: 300 scenarios in 2 min vs 3 days in Excel/Anaplan
-**Money:**
-- Avoid 1 regrettable exit: Save ₹38L CoV (2.5mo revenue) - retention optimizer finds them
-- Avoid capacity breach: See CoV before it happens
-- Better decisions: P10/P50/P90 bands, not point estimates
+## Decision value
 
-**Before v5.0:** "What's our final HC?" → Point estimate, no risk
-**After v5.0:** "What's the probability we hit 550 HC under ₹160Cr with <30% risk and 5 recruiters?" → 68%, with 3 Pareto alternatives
+- See whether a plan is feasible before the hiring year starts.
+- Separate annual payroll (₹ Cr/yr) from monthly run-rate (₹ Cr/mo).
+- Replace a point estimate with a seeded fan chart.
+- Export the trajectory and comparison for a leadership review.
 
-### Differentiation vs Competitors
-- Anaplan / Adaptive / Pigment: Finance-led, deterministic, no survival attrition, no TA capacity queue
-- Visier / One Model: People analytics, descriptive, no Pareto optimization, no CoV
-- ChartHop / Orgvue: Org charting, no Monte Carlo, no retention ROI, no autonomous architect
-- This: HR-native, probabilistic, constrained, autonomous, open-source
+## Differentiation
 
-### Moat
-1. Proprietary survival params tuned on HR data
-2. CoV + supply chain constraint logic (no one models recruiter capacity)
-3. Pareto frontier from open-source optimization
-4. Compounding: As users upload (opt-in), anonymized survival curves improve
+- Finance planning suites are typically deterministic and do not model recruiter throughput or survival attrition.
+- People-analytics tools are often descriptive rather than capacity-constrained simulators.
+- This project is HR-native, probabilistic, open source, and reproducible from a seed.
 
-### Built By
-Sanuj Krishnan, CHRO Ex-Amazon/AWS, 14+ yrs. Bridges people strategy + data science.
+## Built by
 
-### Ask
-- Stars + feedback
-- Design partners: 3 CHROs to test retention ROI with real (anonymized) data
-- Next: Feature 3 Promotion Chain + Feature 4 Skills Ledger (Buy/Build/Borrow/Bot)
+Sanuj Krishnan, HR leader and Work Engineering builder. The product connects people strategy with auditable workforce math.
 
-License: MIT
+## License
+
+MIT
