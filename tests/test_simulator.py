@@ -1,124 +1,147 @@
-from src.data_generator import generate_demo_data
-from src.simulator import WorkforceSimulator, annual_payroll_cr, monthly_run_rate_cr
+"""Extreme cases, planted errors and conservation checks on the engine."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from src.plan import PRESETS, Plan, World
+from src.simulator import CUT_BASES, simulate
+from tests.helpers import CALM, QUIET, ROSTER, average
 
 
-def test_scenario_runs():
-    df = generate_demo_data(n=10, random_seed=1)
-    sim = WorkforceSimulator(df, seed=1)
-    hist, final_df, sev, re = sim.run_scenario(
-        planned_hires_per_month=2,
-        promotion_rate=0.1,
-        salary_inflation=5,
-        attrition_multiplier=1.0,
-        hire_dist={"L3": 0.5, "L4": 0.5},
-        promo_bump_pct=10,
-        backfill_delay=1,
-        cost_per_hire_lakhs=1,
-        promotion_cycle_months=6,
-        restructuring=None,
-    )
-    assert len(hist) == 12
-    assert hist["monthly_cost_cr"].min() >= 0
-    assert len(final_df) == hist["headcount"].iloc[-1]
-    assert sev >= 0
-    assert re >= 0
+def test_people_are_conserved_every_month():
+    for seed in range(5):
+        for plan in PRESETS.values():
+            h = simulate(ROSTER, plan, World(contagion=True), seed)
+            before = ROSTER.n
+            for m in range(12):
+                assert h["headcount"][m] == (
+                    before + h["joiners"][m] - h["resignations"][m] - h["cuts"][m]
+                )
+                before = h["headcount"][m]
 
 
-def test_same_seed_identical_results(demo_df, status_quo_params):
-    sim = WorkforceSimulator(demo_df, seed=99)
-    a = sim.run_scenario(**status_quo_params, seed=99)
-    b = sim.run_scenario(**status_quo_params, seed=99)
-    assert a[0].equals(b[0])
-    assert a[1]["employee_id"].tolist() == b[1]["employee_id"].tolist()
-    c = sim.run_scenario(**status_quo_params, seed=100)
-    assert not a[0]["headcount"].equals(c[0]["headcount"]) or not a[0]["attrition"].equals(
-        c[0]["attrition"]
-    )
+def test_seats_are_conserved():
+    """Every seat that opened is filled, waiting, open or in notice. None vanish."""
+    world = World(joiners_in_pipeline=15)
+    plan = Plan(growth_hires_per_month=5, recruiters=4, backfill_approval_months=3)
+    for seed in range(8):
+        h = simulate(ROSTER, plan, world, seed)
+        opened = 15 + h["growth_seats_opened"].sum() + h["resignations"].sum()
+        assert opened == h["joiners"].sum() + h["empty_seats"][-1]
 
 
-def test_salary_inflation_changes_cost(demo_df, status_quo_params):
-    sim = WorkforceSimulator(demo_df, seed=42)
-    zero = dict(status_quo_params)
-    zero["salary_inflation"] = 0
-    high = dict(status_quo_params)
-    high["salary_inflation"] = 12
-    hist0, _, _, _ = sim.run_scenario(**zero, seed=42)
-    hist12, _, _, _ = sim.run_scenario(**high, seed=42)
-    assert hist12["annual_payroll_cr"].iloc[-1] > hist0["annual_payroll_cr"].iloc[-1]
-    assert hist12["monthly_cost_cr"].iloc[-1] > hist0["monthly_cost_cr"].iloc[-1]
+def test_nothing_happens_when_nothing_should():
+    still = CALM.with_(annual_attrition=0.0, first_year_attrition=None)
+    h = simulate(ROSTER, QUIET, still, 1)
+    assert (h["headcount"] == ROSTER.n).all()
+    assert h["empty_seats"].sum() == 0
 
 
-def test_annual_vs_monthly_cost_units(tiny_roster, status_quo_params):
-    sim = WorkforceSimulator(tiny_roster, seed=1)
-    params = dict(status_quo_params)
-    params["salary_inflation"] = 0
-    params["planned_hires_per_month"] = 0
-    params["attrition_multiplier"] = 0.5
-    hist, final_df, _, _ = sim.run_scenario(**params, seed=1)
-    expected_annual = annual_payroll_cr(final_df["salary_lakhs"])
-    expected_monthly = monthly_run_rate_cr(final_df["salary_lakhs"])
-    # final_df salary is rounded to 4 decimals for display; allow that residue.
-    assert abs(hist["annual_payroll_cr"].iloc[-1] - expected_annual) < 1e-5
-    assert abs(hist["monthly_run_rate_cr"].iloc[-1] - expected_monthly) < 1e-5
-    assert abs(hist["monthly_run_rate_cr"].iloc[-1] * 12 - hist["annual_payroll_cr"].iloc[-1]) < 1e-9
-    # Monthly run-rate must not be mislabeled annual payroll.
-    assert hist["monthly_run_rate_cr"].iloc[-1] < hist["annual_payroll_cr"].iloc[-1]
+def test_no_recruiters_means_no_hires():
+    h = simulate(ROSTER, replace(PRESETS["Grow"], recruiters=0), CALM, 1)
+    assert h["offers_accepted"].sum() == 0
+    assert h["joiners"].sum() == 0
 
 
-def test_vacancy_carry_forward(tiny_roster, status_quo_params):
-    sim = WorkforceSimulator(tiny_roster, seed=3)
-    params = dict(status_quo_params)
-    params.update(
-        {
-            "planned_hires_per_month": 6,
-            "recruiters": 1,
-            "req_per_recruiter": 1,
-            "offer_accept_rate": 1.0,
-            "backfill_delay": 0,
-            "attrition_multiplier": 0.5,
-        }
-    )
-    hist, _, _, _ = sim.run_scenario(**params, seed=3)
-    # Capacity is 1 hire/month, so backlog must persist and generally grow.
-    assert hist["hiring_capacity"].iloc[0] == 1
-    assert hist["unfilled_backlog"].iloc[-1] > 0
-    assert hist["unfilled_backlog"].max() >= hist["unfilled_backlog"].iloc[0]
-    for i in range(1, len(hist)):
-        prev = int(hist["unfilled_backlog"].iloc[i - 1])
-        demand = int(hist["demand"].iloc[i])
-        planned = int(hist["planned_hires"].iloc[i])
-        backfill = int(hist["backfill_due"].iloc[i])
-        assert demand == planned + backfill + prev
-        hired = int(hist["hires"].iloc[i])
-        assert int(hist["unfilled_backlog"].iloc[i]) == max(0, demand - hired)
+def test_part_of_a_hire_carries_over():
+    """0.75 accepted offers a month is nine a year, not zero."""
+    world = CALM.with_(offers_per_recruiter=1.0, offer_accept_rate=0.75)
+    h = simulate(ROSTER, replace(QUIET, recruiters=1, growth_hires_per_month=5), world, 1)
+    assert h["offers_accepted"].sum() == 9
 
 
-def test_status_quo_default_is_feasible():
-    df = generate_demo_data(n=500, random_seed=42)
-    sim = WorkforceSimulator(df, seed=42)
-    from src.presets import PRESETS
+def test_hires_never_exceed_what_recruiters_can_do():
+    world = CALM.with_(offers_per_recruiter=2.0, offer_accept_rate=0.5)
+    h = simulate(ROSTER, replace(QUIET, recruiters=3, growth_hires_per_month=50), world, 1)
+    assert h["offers_accepted"].sum() <= 3 * 2 * 0.5 * 12
 
-    preset = PRESETS["Status Quo"]
-    hist, _, _, _ = sim.run_scenario(
-        planned_hires_per_month=preset["planned_hires"],
-        promotion_rate=preset["promotion_rate"],
-        salary_inflation=preset["salary_inflation"],
-        attrition_multiplier=preset["attrition_multiplier"],
-        hire_dist={
-            "L3": preset["hire_l3"],
-            "L4": preset["hire_l4"],
-            "L5": preset["hire_l5"],
-            "L6": preset["hire_l6"],
-        },
-        promo_bump_pct=preset["promo_bump"],
-        backfill_delay=preset["backfill_delay"],
-        cost_per_hire_lakhs=preset["cost_per_hire"],
-        promotion_cycle_months=preset["promotion_cycle"],
-        recruiters=preset["recruiters"],
-        req_per_recruiter=preset["req_per_recruiter"],
-        offer_accept_rate=preset["offer_accept_rate"],
-        revenue_per_fte_lakh=preset["revenue_per_fte_lakh"],
-        enable_cascade=preset["enable_cascade"],
-        seed=42,
-    )
-    assert int(hist["unfilled_backlog"].max()) == 0
+
+def test_slower_approval_costs_more_empty_seats():
+    totals = [
+        average(replace(QUIET, recruiters=12, backfill_approval_months=d), CALM, "value_lost_cr")
+        for d in (0, 2, 4, 6)
+    ]
+    assert totals == sorted(totals)
+    assert totals[-1] > 1.5 * totals[0]
+
+
+def test_notice_and_dropouts_delay_joiners():
+    plan = replace(QUIET, growth_hires_per_month=8)
+    base = average(plan, CALM, "joiners")
+    assert average(plan, CALM.with_(notice_months=0), "joiners") > base
+    assert average(plan, CALM.with_(offer_dropout_rate=0.5), "joiners") < base
+    h = simulate(ROSTER, plan, CALM.with_(notice_months=3), 1)
+    assert h["joiners"][:3].sum() == 0
+
+
+def test_more_recruiters_never_hurt_headcount():
+    plan = replace(PRESETS["Grow"], growth_hires_per_month=12)
+    ends = [average(replace(plan, recruiters=r), CALM, "joiners") for r in (2, 5, 9)]
+    assert ends == sorted(ends)
+
+
+@pytest.mark.parametrize("basis", CUT_BASES)
+def test_cuts_are_exact_and_the_seats_are_not_refilled(basis):
+    world = CALM.with_(annual_attrition=0.0, first_year_attrition=None)
+    plan = replace(QUIET, cut_count=101, cut_basis=basis, cut_spread_months=3)
+    h = simulate(ROSTER, plan, world, 1)
+    assert h["cuts"].sum() == 101
+    assert h["cuts"][3:].sum() == 0
+    assert h["headcount"][-1] == ROSTER.n - 101
+    assert h["severance_cr"].sum() > 0
+
+
+def test_cuts_raise_resignations_among_those_who_stay():
+    # Same people cut either way, so only the effect on survivors differs.
+    plan = replace(QUIET, cut_count=150)
+    without = average(plan, CALM.with_(survivor_uplift=0.0), "resignations", n=200)
+    with_uplift = average(plan, CALM.with_(survivor_uplift=0.5), "resignations", n=200)
+    assert 1.12 < with_uplift / without < 1.40
+
+
+def test_yearly_cost_is_a_years_pay_not_twelve():
+    world = CALM.with_(annual_attrition=0.0, first_year_attrition=None, recruiter_cost_lakhs=0.0)
+    h = simulate(ROSTER, QUIET, world, 1)
+    assert h["total_cost_cr"].sum() == pytest.approx(ROSTER.salary.sum() / 100.0, rel=1e-6)
+
+
+def test_pay_inflation_changes_cost():
+    world = CALM.with_(annual_attrition=0.0, first_year_attrition=None)
+    flat = simulate(ROSTER, QUIET, world, 1)["payroll_cr"]
+    raised = simulate(ROSTER, QUIET, world.with_(salary_inflation_pct=20.0), 1)["payroll_cr"]
+    assert raised[-1] / flat[-1] == pytest.approx(1.20, rel=1e-6)
+
+
+def test_backfills_are_like_for_like():
+    """With a mix of only juniors for growth, replacements still match the people who left."""
+    world = CALM.with_(first_year_attrition=None, annual_attrition=0.6, notice_months=0,
+                       offer_dropout_rate=0.0)
+    plan = replace(QUIET, recruiters=60, backfill_approval_months=0, hire_mix={"L3": 100})
+    pay = [simulate(ROSTER, plan, world, s)["payroll_cr"][-1] for s in range(30)]
+    assert np.mean(pay) == pytest.approx(ROSTER.salary.sum() / 1200.0, rel=0.05)
+
+
+def test_contagion_only_adds_resignations():
+    hot = CALM.with_(annual_attrition=0.5, first_year_attrition=0.5)
+    calm = average(QUIET, hot, "resignations", n=120)
+    assert average(QUIET, hot.with_(contagion=True), "resignations", n=120) > calm
+
+
+def test_same_seed_same_answer():
+    a = simulate(ROSTER, PRESETS["Cut costs"], World(), 7)
+    b = simulate(ROSTER, PRESETS["Cut costs"], World(), 7)
+    c = simulate(ROSTER, PRESETS["Cut costs"], World(), 8)
+    assert all((a[k] == b[k]).all() for k in a)
+    assert any((a[k] != c[k]).any() for k in a)
+
+
+def test_cutting_everyone_does_not_crash():
+    h = simulate(ROSTER, replace(PRESETS["Grow"], cut_count=9999), World(), 1)
+    assert h["headcount"][0] >= 0
+
+
+def test_empty_hiring_mix_is_refused():
+    with pytest.raises(ValueError, match="mix"):
+        simulate(ROSTER, replace(QUIET, hire_mix={"L3": 0}), World(), 1)

@@ -61,3 +61,28 @@ def test_validate_csv_file_like_roundtrip():
     buf.name = "roster.csv"
     out = validate_csv(buf)
     assert len(out) == 2
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [("level", "Band 4"), ("performance_rating", "Star"), ("promotion_readiness", "Maybe")],
+)
+def test_unknown_labels_are_refused_with_the_allowed_list(column, value):
+    df = pd.read_csv(io.BytesIO(_valid_csv_bytes()))
+    df.loc[0, column] = value
+    with pytest.raises(CsvValidationError, match="Allowed"):
+        validate_csv(df.to_csv(index=False).encode("utf-8"))
+
+
+def test_personal_columns_are_dropped():
+    df = pd.read_csv(io.BytesIO(_valid_csv_bytes()))
+    df = df.assign(name="A Person", employee_id="E1", gender="F", age=40)
+    out = validate_csv(df.to_csv(index=False).encode("utf-8"))
+    assert list(out.columns) == REQUIRED_COLS
+
+
+def test_zero_pay_is_refused():
+    df = pd.read_csv(io.BytesIO(_valid_csv_bytes()))
+    df.loc[0, "salary_lakhs"] = 0
+    with pytest.raises(CsvValidationError, match="above zero"):
+        validate_csv(df.to_csv(index=False).encode("utf-8"))

@@ -6,9 +6,23 @@ import io
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
-from src.constants import MAX_UPLOAD_MB, REQUIRED_COLS
+from src.constants import (
+    LEVELS,
+    MAX_ROSTER_ROWS,
+    MAX_UPLOAD_MB,
+    PERFORMANCE_RATINGS,
+    PROMOTION_READINESS,
+    REQUIRED_COLS,
+)
+
+ALLOWED = {
+    "level": LEVELS,
+    "performance_rating": PERFORMANCE_RATINGS,
+    "promotion_readiness": PROMOTION_READINESS,
+}
 
 
 class CsvValidationError(ValueError):
@@ -71,6 +85,9 @@ def validate_csv(source: Any, max_upload_mb: float = MAX_UPLOAD_MB) -> pd.DataFr
     if df.empty:
         raise CsvValidationError("The uploaded CSV has a header but no employee rows.")
 
+    if len(df) > MAX_ROSTER_ROWS:
+        raise CsvValidationError(f"The CSV has {len(df):,} rows. The limit is {MAX_ROSTER_ROWS:,}.")
+
     missing = [col for col in REQUIRED_COLS if col not in df.columns]
     if missing:
         raise CsvValidationError(
@@ -83,27 +100,30 @@ def validate_csv(source: Any, max_upload_mb: float = MAX_UPLOAD_MB) -> pd.DataFr
     numeric_cols = ["tenure_months", "salary_lakhs"]
     for col in numeric_cols:
         converted = pd.to_numeric(df[col], errors="coerce")
-        if converted.isna().any():
+        if converted.isna().any() or np.isinf(converted).any():
             raise CsvValidationError(
                 f"Column '{col}' must be numeric for every row."
             )
         df[col] = converted
 
-    if (df["salary_lakhs"] < 0).any():
-        raise CsvValidationError("salary_lakhs cannot be negative.")
+    if (df["salary_lakhs"] <= 0).any():
+        raise CsvValidationError("salary_lakhs must be above zero for every row.")
     if (df["tenure_months"] < 0).any():
         raise CsvValidationError("tenure_months cannot be negative.")
 
     for col in ["level", "department", "performance_rating", "promotion_readiness"]:
         if df[col].isna().any() or (df[col].astype(str).str.strip() == "").any():
             raise CsvValidationError(f"Column '{col}' contains empty values.")
-        df[col] = df[col].astype(str)
+        df[col] = df[col].astype(str).str.strip()
 
-    if "employee_id" not in df.columns:
-        df["employee_id"] = [f"EMP_{i + 1:04d}" for i in range(len(df))]
-    if "gender" not in df.columns:
-        df["gender"] = "U"
-    if "age" not in df.columns:
-        df["age"] = 32
+    for col, allowed in ALLOWED.items():
+        # Guessing what an unknown label means would quietly change the answer, so stop instead.
+        unknown = sorted(set(df[col]) - set(allowed))
+        if unknown:
+            raise CsvValidationError(
+                f"Column '{col}' has values this tool does not know: {', '.join(unknown[:3])}. "
+                f"Allowed: {', '.join(allowed)}."
+            )
 
-    return df.reset_index(drop=True)
+    # Names, IDs, gender, age and anything else in the file are dropped here and never used.
+    return df[REQUIRED_COLS].reset_index(drop=True)

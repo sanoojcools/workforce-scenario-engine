@@ -1,639 +1,333 @@
-"""Deterministic 12-month workforce simulator with supply-chain constraints."""
+"""One possible year, month by month.
+
+Every seat is tracked: filled, waiting for approval, open, or accepted and serving notice.
+That is why slow approvals, few recruiters, long notice and dropouts all show up as empty seats.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 import pandas as pd
 
 from src.attrition_model import (
-    compute_attrition_probability,
-    dept_hazard_ratio_from_names,
-    encode_levels,
-    encode_perf,
-    encode_ready,
-    monthly_leave_probability,
-    score_attrition_codes,
+    calibrate,
+    group_ratio,
+    level_medians,
+    monthly_probability,
+    yearly_hazard,
 )
 from src.constants import (
-    DEFAULT_SEED,
+    CONTAGION_RATIO,
+    CONTAGION_SHARE,
+    FALLBACK_SALARY_LAKHS,
     LAKHS_PER_CRORE,
-    LEVEL_BASE_SALARY_LAKHS,
     LEVELS,
-    MONTHS_PER_YEAR,
     PERFORMANCE_RATINGS,
     PROMOTION_READINESS,
     RAMP_MONTHS_BY_LEVEL,
     SIMULATION_MONTHS,
 )
+from src.plan import Plan, World
 
-LEVEL_BASE_BY_CODE = np.array([LEVEL_BASE_SALARY_LAKHS[lvl] for lvl in LEVELS], dtype=float)
-RAMP_BY_CODE = np.array([RAMP_MONTHS_BY_LEVEL[lvl] for lvl in LEVELS], dtype=float)
-PERF_NAMES = np.array(PERFORMANCE_RATINGS, dtype=object)
-READY_NAMES = np.array(PROMOTION_READINESS, dtype=object)
-LEVEL_NAMES = np.array(LEVELS, dtype=object)
+FALLBACK_PAY = np.array([FALLBACK_SALARY_LAKHS[lv] for lv in LEVELS])
+RAMP = np.array([RAMP_MONTHS_BY_LEVEL[lv] for lv in LEVELS])
+LONG_SERVING = 999
 
-
-def hiring_capacity(recruiters, req_per_recruiter, offer_accept_rate) -> int:
-    raw = float(recruiters) * float(req_per_recruiter) * float(offer_accept_rate)
-    return int(raw) if raw > 0 else 0
-
-
-def annual_payroll_cr(salary_lakhs) -> float:
-    """Annual CTC in ₹ crore. salary_lakhs is annual pay in lakhs."""
-    return float(np.sum(salary_lakhs)) / LAKHS_PER_CRORE
-
-
-def monthly_run_rate_cr(salary_lakhs) -> float:
-    return annual_payroll_cr(salary_lakhs) / MONTHS_PER_YEAR
-
-
-def _normalize_hire_dist(hire_dist: dict | None) -> tuple[np.ndarray, np.ndarray]:
-    dist = dict(hire_dist or {})
-    codes = np.array([0, 1, 2, 3], dtype=np.int16)  # L3-L6
-    weights = np.array(
-        [float(dist.get(lvl, 0.0)) for lvl in ["L3", "L4", "L5", "L6"]], dtype=float
-    )
-    total = weights.sum()
-    if total <= 0:
-        weights = np.array([0.41, 0.33, 0.21, 0.05], dtype=float)
-    else:
-        weights = weights / total
-    return codes, weights
-
-
-def _ensure_feature_columns(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    if "attrition_probability" not in out.columns:
-        out = compute_attrition_probability(out)
-    if "employee_id" not in out.columns:
-        out["employee_id"] = [f"EMP_{i + 1:04d}" for i in range(len(out))]
-    if "gender" not in out.columns:
-        out["gender"] = "U"
-    if "age" not in out.columns:
-        out["age"] = 32
-    if "promotion_readiness" not in out.columns:
-        out["promotion_readiness"] = "Not Ready"
-    if "department" not in out.columns:
-        out["department"] = "Engineering"
-    return out.reset_index(drop=True)
-
-
-@dataclass
-class WorkforceState:
-    employee_id: np.ndarray
-    level_code: np.ndarray
-    department: np.ndarray
-    dept_hr: np.ndarray
-    tenure_months: np.ndarray
-    perf_code: np.ndarray
-    salary_lakhs: np.ndarray
-    age: np.ndarray
-    gender: np.ndarray
-    ready_code: np.ndarray
-    months_employed: np.ndarray
-
-    @property
-    def n(self) -> int:
-        return int(self.salary_lakhs.size)
-
-    def take(self, mask: np.ndarray) -> "WorkforceState":
-        return WorkforceState(
-            employee_id=self.employee_id[mask],
-            level_code=self.level_code[mask],
-            department=self.department[mask],
-            dept_hr=self.dept_hr[mask],
-            tenure_months=self.tenure_months[mask],
-            perf_code=self.perf_code[mask],
-            salary_lakhs=self.salary_lakhs[mask],
-            age=self.age[mask],
-            gender=self.gender[mask],
-            ready_code=self.ready_code[mask],
-            months_employed=self.months_employed[mask],
-        )
-
-    def append(self, other: "WorkforceState") -> "WorkforceState":
-        if other.n == 0:
-            return self
-        if self.n == 0:
-            return other
-        return WorkforceState(
-            employee_id=np.concatenate([self.employee_id, other.employee_id]),
-            level_code=np.concatenate([self.level_code, other.level_code]),
-            department=np.concatenate([self.department, other.department]),
-            dept_hr=np.concatenate([self.dept_hr, other.dept_hr]),
-            tenure_months=np.concatenate([self.tenure_months, other.tenure_months]),
-            perf_code=np.concatenate([self.perf_code, other.perf_code]),
-            salary_lakhs=np.concatenate([self.salary_lakhs, other.salary_lakhs]),
-            age=np.concatenate([self.age, other.age]),
-            gender=np.concatenate([self.gender, other.gender]),
-            ready_code=np.concatenate([self.ready_code, other.ready_code]),
-            months_employed=np.concatenate([self.months_employed, other.months_employed]),
-        )
-
-    def to_frame(self) -> pd.DataFrame:
-        df = pd.DataFrame(
-            {
-                "employee_id": self.employee_id,
-                "level": LEVEL_NAMES[self.level_code],
-                "department": self.department,
-                "tenure_months": self.tenure_months.astype(int),
-                "performance_rating": PERF_NAMES[self.perf_code],
-                "salary_lakhs": np.round(self.salary_lakhs, 4),
-                "age": self.age.astype(int),
-                "gender": self.gender,
-                "promotion_readiness": READY_NAMES[self.ready_code],
-            }
-        )
-        return compute_attrition_probability(df)
-
-
-def state_from_frame(df: pd.DataFrame) -> WorkforceState:
-    frame = _ensure_feature_columns(df)
-    n = len(frame)
-    department = frame["department"].astype(str).to_numpy()
-    return WorkforceState(
-        employee_id=frame["employee_id"].astype(str).to_numpy().copy(),
-        level_code=encode_levels(frame["level"]).copy(),
-        department=department.copy(),
-        dept_hr=dept_hazard_ratio_from_names(department).copy(),
-        tenure_months=frame["tenure_months"].astype(float).to_numpy().copy(),
-        perf_code=encode_perf(frame["performance_rating"]).copy(),
-        salary_lakhs=frame["salary_lakhs"].astype(float).to_numpy().copy(),
-        age=pd.to_numeric(frame["age"], errors="coerce").fillna(32).to_numpy(dtype=float).copy(),
-        gender=frame["gender"].astype(str).to_numpy().copy(),
-        ready_code=encode_ready(frame["promotion_readiness"]).copy(),
-        months_employed=np.full(n, 999, dtype=np.int16),
-    )
-
-
-def _empty_state() -> WorkforceState:
-    return WorkforceState(
-        employee_id=np.array([], dtype=object),
-        level_code=np.array([], dtype=np.int16),
-        department=np.array([], dtype=object),
-        dept_hr=np.array([], dtype=float),
-        tenure_months=np.array([], dtype=float),
-        perf_code=np.array([], dtype=np.int16),
-        salary_lakhs=np.array([], dtype=float),
-        age=np.array([], dtype=float),
-        gender=np.array([], dtype=object),
-        ready_code=np.array([], dtype=np.int16),
-        months_employed=np.array([], dtype=np.int16),
-    )
-
-
-def _effective_headcount(state: WorkforceState) -> float:
-    if state.n == 0:
-        return 0.0
-    ramp = RAMP_BY_CODE[state.level_code]
-    productivity = np.clip(state.months_employed / np.maximum(ramp, 1e-6), 0.0, 1.0)
-    productivity = np.where(state.months_employed >= 999, 1.0, productivity)
-    return float(productivity.sum())
-
-
-def _select_target_indices(state: WorkforceState, cfg: dict, n: int, rng) -> np.ndarray:
-    if state.n == 0 or n <= 0:
-        return np.array([], dtype=int)
-    eligible = np.ones(state.n, dtype=bool)
-    protected_levels = set(cfg.get("protected_levels") or [])
-    protected_depts = set(cfg.get("protected_depts") or [])
-    if protected_levels:
-        protected_codes = [LEVELS.index(lv) for lv in protected_levels if lv in LEVELS]
-        eligible &= ~np.isin(state.level_code, protected_codes)
-    if protected_depts:
-        eligible &= ~np.isin(state.department, list(protected_depts))
-    idx = np.flatnonzero(eligible)
-    if idx.size == 0:
-        return idx
-    n = min(int(n), idx.size)
-    criteria = cfg.get("criteria", "random")
-    if criteria == "lifo":
-        order = np.argsort(state.tenure_months[idx], kind="mergesort")
-        return idx[order[:n]]
-    if criteria == "performance":
-        order = np.argsort(state.perf_code[idx], kind="mergesort")
-        return idx[order[:n]]
-    if criteria == "cost":
-        order = np.argsort(-state.salary_lakhs[idx], kind="mergesort")
-        return idx[order[:n]]
-    if criteria == "level":
-        order = np.argsort(-state.level_code[idx], kind="mergesort")
-        return idx[order[:n]]
-    chosen = rng.choice(idx, size=n, replace=False)
-    return np.sort(chosen)
-
-
-def _make_hires(
-    n_hire: int,
-    month: int,
-    hire_codes: np.ndarray,
-    hire_weights: np.ndarray,
-    departments: np.ndarray,
-    dept_hr_lookup: dict,
-    salary_inflation: float,
-    rng,
-) -> WorkforceState:
-    if n_hire <= 0:
-        return _empty_state()
-    level_code = rng.choice(hire_codes, n_hire, p=hire_weights).astype(np.int16)
-    if departments.size == 0:
-        departments = np.array(
-            ["Engineering", "Finance", "HR", "Sales", "Product", "Operations"]
-        )
-    depts = rng.choice(departments, n_hire)
-    dept_hr = np.fromiter(
-        (dept_hr_lookup.get(str(d), 1.0) for d in depts), dtype=float, count=n_hire
-    )
-    inflation_factor = (1.0 + float(salary_inflation) / 100.0) ** (month / 12.0)
-    salary = (
-        LEVEL_BASE_BY_CODE[level_code] * rng.uniform(0.9, 1.1, n_hire) * inflation_factor
-    )
-    perf_code = rng.choice(np.array([1, 2, 0], dtype=np.int16), n_hire, p=[0.6, 0.3, 0.1])
-    return WorkforceState(
-        employee_id=np.array([f"HIRE_{month}_{i}" for i in range(n_hire)], dtype=object),
-        level_code=level_code,
-        department=depts.astype(object),
-        dept_hr=dept_hr,
-        tenure_months=rng.integers(1, 12, n_hire).astype(float),
-        perf_code=perf_code.astype(np.int16),
-        salary_lakhs=salary.astype(float),
-        age=rng.integers(24, 34, n_hire).astype(float),
-        gender=rng.choice(["M", "F", "NB"], n_hire, p=[0.60, 0.38, 0.02]).astype(object),
-        ready_code=np.zeros(n_hire, dtype=np.int16),
-        months_employed=np.zeros(n_hire, dtype=np.int16),
-    )
-
-
-def _promote(state: WorkforceState, promotion_rate, promo_bump_pct, rng):
-    if state.n == 0 or promotion_rate <= 0:
-        return state, 0
-    # Ready Now=1, Ready 1-2Y=2; EE=2, GE=3; L8=5
-    eligible = (
-        ((state.ready_code == 1) | (state.ready_code == 2))
-        & ((state.perf_code == 2) | (state.perf_code == 3))
-        & (state.level_code != 5)
-    )
-    eligible_idx = np.flatnonzero(eligible)
-    n_promote = int(len(eligible_idx) * float(promotion_rate))
-    if n_promote <= 0 or eligible_idx.size == 0:
-        return state, 0
-    n_promote = min(n_promote, eligible_idx.size)
-    chosen = rng.choice(eligible_idx, size=n_promote, replace=False)
-    level_code = state.level_code.copy()
-    salary = state.salary_lakhs.copy()
-    ready = state.ready_code.copy()
-    level_code[chosen] = np.minimum(level_code[chosen] + 1, 5)
-    salary[chosen] = salary[chosen] * (1.0 + float(promo_bump_pct) / 100.0)
-    ready[chosen] = 0
-    promoted = WorkforceState(
-        employee_id=state.employee_id,
-        level_code=level_code,
-        department=state.department,
-        dept_hr=state.dept_hr,
-        tenure_months=state.tenure_months,
-        perf_code=state.perf_code,
-        salary_lakhs=salary,
-        age=state.age,
-        gender=state.gender,
-        ready_code=ready,
-        months_employed=state.months_employed,
-    )
-    return promoted, int(n_promote)
-
-
-HISTORY_COLUMNS = [
+COLUMNS = [
     "month",
     "headcount",
     "effective_headcount",
-    "annual_payroll_cr",
-    "monthly_run_rate_cr",
-    "hire_cost_cr",
-    "severance_cr",
-    "monthly_cost_cr",
-    "attrition",
-    "hires",
-    "planned_hires",
-    "backfill_due",
-    "demand",
-    "hiring_capacity",
-    "unfilled",
-    "unfilled_backlog",
+    "resignations",
+    "cuts",
+    "growth_seats_opened",
+    "offers_accepted",
+    "dropouts",
+    "joiners",
     "promotions",
-    "restructure_exits",
-    "cov_lakhs",
-    "cov_month_lakhs",
+    "seats_awaiting_approval",
+    "seats_open",
+    "seats_in_notice",
+    "empty_seats",
+    "payroll_cr",
+    "hiring_cr",
+    "recruiters_cr",
+    "severance_cr",
+    "total_cost_cr",
+    "value_lost_cr",
+    "pay_saved_cr",
 ]
 
 
-def simulate(
-    baseline_df: pd.DataFrame,
-    planned_hires_per_month: int = 4,
-    promotion_rate: float = 0.08,
-    salary_inflation: float = 6.0,
-    attrition_multiplier: float = 1.0,
-    hire_dist: dict | None = None,
-    promo_bump_pct: float = 12.0,
-    backfill_delay: int = 1,
-    cost_per_hire_lakhs: float = 2.0,
-    promotion_cycle_months: int = 6,
-    restructuring: dict | None = None,
-    recruiters: int = 8,
-    req_per_recruiter: int = 4,
-    offer_accept_rate: float = 0.80,
-    revenue_per_fte_lakh: float = 15.0,
-    ramp_months_by_level: dict | None = None,
-    enable_cascade: bool = False,
-    seed: int = DEFAULT_SEED,
-    months: int = SIMULATION_MONTHS,
-    collect_final_frame: bool = True,
-    initial_state: WorkforceState | None = None,
-) -> dict[str, Any]:
-    """Run one seeded scenario and return history plus optional final roster."""
-    del ramp_months_by_level
-    rng = np.random.default_rng(int(seed))
-    state = initial_state if initial_state is not None else state_from_frame(baseline_df)
-    # Copy arrays so cached baseline state is never mutated.
-    state = WorkforceState(
-        employee_id=state.employee_id.copy(),
-        level_code=state.level_code.copy(),
-        department=state.department.copy(),
-        dept_hr=state.dept_hr.copy(),
-        tenure_months=state.tenure_months.copy(),
-        perf_code=state.perf_code.copy(),
-        salary_lakhs=state.salary_lakhs.copy(),
-        age=state.age.copy(),
-        gender=state.gender.copy(),
-        ready_code=state.ready_code.copy(),
-        months_employed=state.months_employed.copy(),
-    )
-    hire_codes, hire_weights = _normalize_hire_dist(hire_dist)
-    history = np.zeros((months, len(HISTORY_COLUMNS)), dtype=float)
-    backfill_queue: dict[int, int] = {}
-    open_backlog = 0
-    total_severance = 0.0
-    total_restructure = 0
-    total_cov = 0.0
-    team_exits_last_month: dict[str, int] = {}
-    monthly_inflation = (1.0 + float(salary_inflation) / 100.0) ** (1.0 / 12.0)
-    capacity = hiring_capacity(recruiters, req_per_recruiter, offer_accept_rate)
-    dept_hr_lookup = {
-        str(dept): float(hr)
-        for dept, hr in zip(state.department, state.dept_hr)
-    }
-    for name in ["Engineering", "Finance", "HR", "Sales", "Product", "Operations"]:
-        dept_hr_lookup.setdefault(
-            name, float(dept_hazard_ratio_from_names([name])[0])
+@dataclass(frozen=True)
+class Roster:
+    """A workforce as arrays, so a year runs in milliseconds."""
+
+    level: np.ndarray
+    dept: np.ndarray
+    dept_names: tuple
+    tenure: np.ndarray
+    perf: np.ndarray
+    ready: np.ndarray
+    salary: np.ndarray
+    medians: np.ndarray
+
+    @property
+    def n(self) -> int:
+        return int(self.level.size)
+
+    @classmethod
+    def from_frame(cls, df: pd.DataFrame) -> "Roster":
+        def codes(column, names):
+            lookup = {name: i for i, name in enumerate(names)}
+            values = df[column].map(lookup)
+            if values.isna().any():
+                bad = sorted(set(df.loc[values.isna(), column].astype(str)))[:3]
+                raise ValueError(f"Unknown {column}: {', '.join(bad)}")
+            return values.to_numpy(dtype=np.int64)
+
+        names = tuple(sorted(df["department"].astype(str).unique()))
+        level = codes("level", LEVELS)
+        salary = df["salary_lakhs"].to_numpy(dtype=float)
+        return cls(
+            level=level,
+            dept=codes("department", names),
+            dept_names=names,
+            tenure=df["tenure_months"].to_numpy(dtype=float),
+            perf=codes("performance_rating", PERFORMANCE_RATINGS),
+            ready=codes("promotion_readiness", PROMOTION_READINESS),
+            salary=salary,
+            medians=level_medians(level, salary, FALLBACK_PAY),
         )
+
+    def ratio(self, use_groups: bool = True) -> np.ndarray:
+        return group_ratio(
+            self.level, self.tenure, self.perf, self.ready, self.salary, self.medians, use_groups
+        )
+
+
+def accepted_offers_per_month(recruiters, offers_per_recruiter, offer_accept_rate) -> float:
+    """Offers accepted a month. Zero recruiters means zero, never unlimited."""
+    return max(0.0, float(recruiters) * float(offers_per_recruiter) * float(offer_accept_rate))
+
+
+def _mix(plan: Plan) -> np.ndarray:
+    weights = np.array([max(0.0, float(plan.hire_mix.get(lv, 0))) for lv in LEVELS])
+    if weights.sum() == 0:
+        raise ValueError("The hiring mix adds up to zero. Give at least one level a share.")
+    return weights / weights.sum()
+
+
+def _choose_cuts(basis, people, count, rng) -> np.ndarray:
+    n = people["level"].size
+    count = min(int(count), n)
+    if basis == "newest first":
+        return np.argsort(people["tenure"], kind="stable")[:count]
+    if basis == "highest paid first":
+        return np.argsort(-people["salary"], kind="stable")[:count]
+    if basis == "lowest rated first":
+        return np.argsort(people["perf"], kind="stable")[:count]
+    if basis == "random":
+        return rng.choice(n, size=count, replace=False)
+    raise ValueError(f"Unknown basis for cuts: {basis}")
+
+
+CUT_BASES = ["random", "newest first", "highest paid first", "lowest rated first"]
+
+
+def simulate(
+    roster: Roster, plan: Plan, world: World, seed: int = 0, months: int = SIMULATION_MONTHS
+) -> dict:
+    """Run one year and return {column: array over months}."""
+    streams = [np.random.default_rng([int(seed), k]) for k in range(6)]
+    rng_quit, rng_seat, rng_join, rng_promo, rng_drop, rng_cut = streams
+
+    first_scale, other_scale = calibrate(
+        roster.tenure,
+        roster.ratio(world.use_group_differences),
+        world.annual_attrition,
+        world.first_year_attrition,
+    )
+    people = {
+        "level": roster.level.copy(),
+        "dept": roster.dept.copy(),
+        "tenure": roster.tenure.copy(),
+        "perf": roster.perf.copy(),
+        "ready": roster.ready.copy(),
+        "salary": roster.salary.copy(),
+        "served": np.full(roster.n, LONG_SERVING, dtype=float),
+    }
+    n_depts = len(roster.dept_names)
+    mix = _mix(plan)
+    inflation = (1.0 + world.salary_inflation_pct / 100.0) ** (1.0 / 12.0)
+    capacity = accepted_offers_per_month(
+        plan.recruiters, world.offers_per_recruiter, world.offer_accept_rate
+    )
+    notice = int(world.notice_months)
+
+    def draw_seats(count):
+        shares = np.bincount(people["dept"], minlength=n_depts).astype(float)
+        shares = shares / shares.sum() if shares.sum() else np.full(n_depts, 1.0 / n_depts)
+        return np.column_stack(
+            [
+                rng_seat.choice(len(LEVELS), size=count, p=mix),
+                rng_seat.choice(n_depts, size=count, p=shares),
+            ]
+        ).astype(np.int64)
+
+    none = np.empty((0, 2), dtype=np.int64)
+    approving: dict[int, list] = {}
+    arriving: dict[int, list] = {}
+    open_seats = none
+    if world.joiners_in_pipeline > 0:
+        seats = draw_seats(int(world.joiners_in_pipeline))
+        for i, part in enumerate(np.array_split(seats, max(1, notice))):
+            arriving.setdefault(i + 1, []).append(part)
+
+    history = {name: np.zeros(months) for name in COLUMNS}
+    leftover_capacity = 0.0
+    uplift_until = 0
+    hot_depts = np.zeros(n_depts, dtype=bool)
+    price = 1.0
 
     for month in range(1, months + 1):
-        re_exits = 0
-        re_sev = 0.0
-        if (
-            restructuring
-            and restructuring.get("enabled")
-            and restructuring.get("cut_count", 0) > 0
-        ):
-            spread = max(1, int(restructuring.get("spread_months", 1)))
-            if month <= spread:
-                monthly_cut = int(restructuring["cut_count"]) // spread
-                if month == spread:
-                    monthly_cut += int(restructuring["cut_count"]) % spread
-                if monthly_cut > 0 and state.n > monthly_cut:
-                    targets = _select_target_indices(state, restructuring, monthly_cut, rng)
-                    if targets.size > 0:
-                        re_exits = int(targets.size)
-                        monthly_ctc_lakhs = state.salary_lakhs[targets].sum() / 12.0
-                        re_sev = (
-                            monthly_ctc_lakhs
-                            * float(restructuring.get("severance_months", 0))
-                            / LAKHS_PER_CRORE
-                        )
-                        total_severance += re_sev
-                        total_restructure += re_exits
-                        keep = np.ones(state.n, dtype=bool)
-                        keep[targets] = False
-                        state = state.take(keep)
-                        if restructuring.get("backfill"):
-                            due = month + int(backfill_delay)
-                            backfill_queue[due] = backfill_queue.get(due, 0) + re_exits
+        row = month - 1
+        cuts = 0
+        severance = 0.0
+        spread = max(1, int(plan.cut_spread_months))
+        if plan.cut_count > 0 and month <= spread:
+            due = plan.cut_count // spread + (plan.cut_count % spread if month == spread else 0)
+            chosen = _choose_cuts(plan.cut_basis, people, due, rng_cut)
+            cuts = chosen.size
+            severance = people["salary"][chosen].sum() / 12.0 * plan.severance_months
+            keep = np.ones(people["level"].size, dtype=bool)
+            keep[chosen] = False
+            people = {k: v[keep] for k, v in people.items()}
+            if cuts:
+                uplift_until = month + int(world.survivor_uplift_months) - 1
 
-        if state.n > 0:
-            state.salary_lakhs *= monthly_inflation
-            state.tenure_months += 1.0
-            employed = state.months_employed
-            state.months_employed = np.where(employed >= 999, employed, employed + 1).astype(
-                np.int16
-            )
-            scored = score_attrition_codes(
-                state.level_code,
-                state.dept_hr,
-                state.tenure_months,
-                state.perf_code,
-                state.salary_lakhs,
-                state.ready_code,
-            )
-            monthly_p = monthly_leave_probability(
-                scored["attrition_probability"], attrition_multiplier
-            )
-            if enable_cascade and month > 1:
-                boosted = monthly_p.copy()
-                for dept, exits in team_exits_last_month.items():
-                    if exits > 2:
-                        boosted = np.where(state.department == dept, boosted * 1.4, boosted)
-                monthly_p = boosted
-            monthly_p = np.clip(monthly_p, 0.0, 0.90)
-            leaves = rng.random(state.n) < monthly_p
-        else:
-            leaves = np.array([], dtype=bool)
+        people["salary"] = people["salary"] * inflation
+        price *= inflation
+        medians = roster.medians * price
 
-        n_leavers = int(leaves.sum()) if state.n else 0
-        if enable_cascade:
-            team_exits_last_month = {}
-            if n_leavers:
-                unique, counts = np.unique(state.department[leaves], return_counts=True)
-                team_exits_last_month = {str(k): int(v) for k, v in zip(unique, counts)}
-        if state.n:
-            state = state.take(~leaves)
-
-        if n_leavers > 0 and backfill_delay >= 0:
-            due = month + int(backfill_delay)
-            backfill_queue[due] = backfill_queue.get(due, 0) + n_leavers
-
-        n_promote = 0
-        cycle = max(1, int(promotion_cycle_months))
-        if month % cycle == 0:
-            state, n_promote = _promote(state, promotion_rate, promo_bump_pct, rng)
-
-        backfill_due = int(backfill_queue.pop(month, 0))
-        demand = int(planned_hires_per_month) + backfill_due + int(open_backlog)
-        actual_hires = min(demand, capacity) if capacity > 0 else demand
-        open_backlog = max(0, demand - actual_hires)
-        cov_month = open_backlog * float(revenue_per_fte_lakh)
-        total_cov += cov_month
-
-        new_hires = _make_hires(
-            actual_hires,
-            month,
-            hire_codes,
-            hire_weights,
-            state.department if state.n else np.array([], dtype=object),
-            dept_hr_lookup,
-            salary_inflation,
-            rng,
+        hazard = yearly_hazard(
+            people["tenure"],
+            group_ratio(
+                people["level"],
+                people["tenure"],
+                people["perf"],
+                people["ready"],
+                people["salary"],
+                medians,
+                world.use_group_differences,
+            ),
+            first_scale,
+            other_scale,
+            plan.first_year_attrition_reduction,
         )
-        state = state.append(new_hires)
-
-        annual_cr = annual_payroll_cr(state.salary_lakhs)
-        monthly_rr = annual_cr / MONTHS_PER_YEAR
-        hire_cost_cr = actual_hires * float(cost_per_hire_lakhs) / LAKHS_PER_CRORE
-        monthly_cost = monthly_rr + hire_cost_cr + re_sev
-        history[month - 1] = [
-            month,
-            state.n,
-            _effective_headcount(state),
-            annual_cr,
-            monthly_rr,
-            hire_cost_cr,
-            re_sev,
-            monthly_cost,
-            n_leavers,
-            actual_hires,
-            int(planned_hires_per_month),
-            backfill_due,
-            demand,
-            capacity,
-            open_backlog,
-            open_backlog,
-            n_promote,
-            re_exits,
-            total_cov,
-            cov_month,
-        ]
-
-    if collect_final_frame:
-        hist = pd.DataFrame(history, columns=HISTORY_COLUMNS)
-        int_cols = [
-            "month",
-            "headcount",
-            "attrition",
-            "hires",
-            "planned_hires",
-            "backfill_due",
-            "demand",
-            "hiring_capacity",
-            "unfilled",
-            "unfilled_backlog",
-            "promotions",
-            "restructure_exits",
-        ]
-        hist[int_cols] = hist[int_cols].astype(int)
-        final_df = state.to_frame()
-    else:
-        hist = pd.DataFrame()
-        final_df = pd.DataFrame()
-    return {
-        "history": hist,
-        "history_array": history,
-        "final_df": final_df,
-        "total_severance": float(total_severance),
-        "total_restructure": int(total_restructure),
-        "open_backlog": int(open_backlog),
-        "total_cov_lakhs": float(total_cov),
-        "hiring_capacity": int(capacity),
-        "seed": int(seed),
-    }
-
-
-def simulate_metrics_only(
-    baseline_df: pd.DataFrame,
-    seed: int,
-    initial_state: WorkforceState | None = None,
-    **params,
-) -> dict[str, Any]:
-    """Fast path used by Monte Carlo and Pareto: skip final roster scoring."""
-    result = simulate(
-        baseline_df,
-        seed=seed,
-        collect_final_frame=False,
-        initial_state=initial_state,
-        **params,
-    )
-    hist_arr = result["history_array"]
-    col = {name: i for i, name in enumerate(HISTORY_COLUMNS)}
-    return {
-        "headcount": hist_arr[:, col["headcount"]],
-        "effective_headcount": hist_arr[:, col["effective_headcount"]],
-        "monthly_cost_cr": hist_arr[:, col["monthly_cost_cr"]],
-        "annual_payroll_cr": hist_arr[:, col["annual_payroll_cr"]],
-        "unfilled_backlog": hist_arr[:, col["unfilled_backlog"]],
-        "cov_lakhs": hist_arr[:, col["cov_lakhs"]],
-        "final_headcount": float(hist_arr[-1, col["headcount"]]),
-        "final_cost": float(hist_arr[-1, col["monthly_cost_cr"]]),
-        "final_annual_payroll_cr": float(hist_arr[-1, col["annual_payroll_cr"]]),
-        "final_unfilled": int(hist_arr[-1, col["unfilled_backlog"]]),
-        "cov": float(hist_arr[-1, col["cov_lakhs"]]),
-    }
-
-
-class WorkforceSimulator:
-    def __init__(self, baseline_df: pd.DataFrame, seed: int = DEFAULT_SEED):
-        self.baseline = _ensure_feature_columns(baseline_df)
-        self.months = SIMULATION_MONTHS
-        self.seed = int(seed)
-
-    def run_scenario(
-        self,
-        planned_hires_per_month,
-        promotion_rate,
-        salary_inflation,
-        attrition_multiplier,
-        hire_dist,
-        promo_bump_pct,
-        backfill_delay,
-        cost_per_hire_lakhs,
-        promotion_cycle_months,
-        restructuring=None,
-        recruiters=8,
-        req_per_recruiter=4,
-        offer_accept_rate=0.80,
-        revenue_per_fte_lakh=15,
-        ramp_months_by_level=None,
-        enable_cascade=False,
-        seed=None,
-    ):
-        result = simulate(
-            self.baseline,
-            planned_hires_per_month=planned_hires_per_month,
-            promotion_rate=promotion_rate,
-            salary_inflation=salary_inflation,
-            attrition_multiplier=attrition_multiplier,
-            hire_dist=hire_dist,
-            promo_bump_pct=promo_bump_pct,
-            backfill_delay=backfill_delay,
-            cost_per_hire_lakhs=cost_per_hire_lakhs,
-            promotion_cycle_months=promotion_cycle_months,
-            restructuring=restructuring,
-            recruiters=recruiters,
-            req_per_recruiter=req_per_recruiter,
-            offer_accept_rate=offer_accept_rate,
-            revenue_per_fte_lakh=revenue_per_fte_lakh,
-            ramp_months_by_level=ramp_months_by_level,
-            enable_cascade=enable_cascade,
-            seed=self.seed if seed is None else seed,
-            months=self.months,
-            collect_final_frame=True,
-        )
-        return (
-            result["history"],
-            result["final_df"],
-            result["total_severance"],
-            result["total_restructure"],
+        if month <= uplift_until:
+            hazard = hazard * (1.0 + world.survivor_uplift)
+        if world.contagion and hot_depts.any():
+            hazard = np.where(hot_depts[people["dept"]], hazard * CONTAGION_RATIO, hazard)
+        leaving = rng_quit.random(people["level"].size) < monthly_probability(hazard)
+        resignations = int(leaving.sum())
+        if world.contagion:
+            size = np.maximum(np.bincount(people["dept"], minlength=n_depts), 1)
+            lost = np.bincount(people["dept"][leaving], minlength=n_depts)
+            hot_depts = (lost / size >= CONTAGION_SHARE) & (lost >= 2)
+        if resignations:
+            # Like for like: the empty seat keeps the leaver's level and department.
+            seats = np.column_stack([people["level"][leaving], people["dept"][leaving]])
+            approving.setdefault(month + int(plan.backfill_approval_months), []).append(seats)
+            people = {k: v[~leaving] for k, v in people.items()}
+        people["tenure"] = people["tenure"] + 1.0
+        people["served"] = np.where(
+            people["served"] >= LONG_SERVING, people["served"], people["served"] + 1.0
         )
 
+        promoted = 0
+        if month % max(1, int(plan.promotion_cycle_months)) == 0 and plan.promotion_rate > 0:
+            eligible = np.flatnonzero(
+                np.isin(people["ready"], (1, 2))
+                & (people["perf"] >= 2)
+                & (people["level"] < len(LEVELS) - 1)
+            )
+            promoted = int(round(eligible.size * plan.promotion_rate))
+            if promoted:
+                chosen = rng_promo.choice(eligible, size=promoted, replace=False)
+                people["level"][chosen] += 1
+                people["salary"][chosen] *= 1.0 + plan.promotion_raise_pct / 100.0
+                people["ready"][chosen] = 0
 
-def run_scenario(baseline_df: pd.DataFrame, seed: int = DEFAULT_SEED, **params):
-    sim = WorkforceSimulator(baseline_df, seed=seed)
-    return sim.run_scenario(**params)
+        newly_open = approving.pop(month, [])
+        growth = int(plan.growth_hires_per_month)
+        if growth:
+            newly_open.append(draw_seats(growth))
+        open_seats = np.vstack([open_seats, *newly_open]) if newly_open else open_seats
+
+        # Part of an offer carries over, so 0.75 a month is nine a year and not zero.
+        leftover_capacity += capacity
+        accepted = min(int(leftover_capacity + 1e-9), len(open_seats))
+        leftover_capacity = min(leftover_capacity - accepted, 1.0)
+        if accepted:
+            arriving.setdefault(month + notice, []).append(open_seats[:accepted])
+            open_seats = open_seats[accepted:]
+
+        joiners = dropouts = 0
+        due_now = arriving.pop(month, [])
+        if due_now:
+            due_seats = np.vstack(due_now)
+            dropped = rng_drop.random(len(due_seats)) < world.offer_dropout_rate
+            dropouts = int(dropped.sum())
+            if dropouts:
+                open_seats = np.vstack([due_seats[dropped], open_seats])
+            came = due_seats[~dropped]
+            joiners = len(came)
+            if joiners:
+                new = {
+                    "level": came[:, 0],
+                    "dept": came[:, 1],
+                    "tenure": np.zeros(joiners),
+                    "perf": rng_join.choice([0, 1, 2], size=joiners, p=[0.1, 0.6, 0.3]),
+                    "ready": np.zeros(joiners, dtype=np.int64),
+                    "salary": medians[came[:, 0]] * rng_join.uniform(0.9, 1.1, joiners),
+                    "served": np.zeros(joiners),
+                }
+                people = {k: np.concatenate([people[k], new[k]]) for k in people}
+
+        waiting = [s for group in approving.values() for s in group]
+        serving = [s for group in arriving.values() for s in group]
+        empty = np.vstack([open_seats, *waiting, *serving]) if waiting or serving else open_seats
+        pay_of_empty = float(medians[empty[:, 0]].sum()) / 12.0
+
+        payroll = float(people["salary"].sum()) / 12.0
+        hiring = joiners * world.cost_per_hire_lakhs
+        team = plan.recruiters * world.recruiter_cost_lakhs / 12.0
+        output = np.clip(people["served"] / RAMP[people["level"]], 0.0, 1.0)
+        values = {
+            "month": month,
+            "headcount": people["level"].size,
+            "effective_headcount": float(output.sum()),
+            "resignations": resignations,
+            "cuts": cuts,
+            "growth_seats_opened": growth,
+            "offers_accepted": accepted,
+            "dropouts": dropouts,
+            "joiners": joiners,
+            "promotions": promoted,
+            "seats_awaiting_approval": sum(len(s) for s in waiting),
+            "seats_open": len(open_seats),
+            "seats_in_notice": sum(len(s) for s in serving),
+            "empty_seats": len(empty),
+            "payroll_cr": payroll / LAKHS_PER_CRORE,
+            "hiring_cr": hiring / LAKHS_PER_CRORE,
+            "recruiters_cr": team / LAKHS_PER_CRORE,
+            "severance_cr": severance / LAKHS_PER_CRORE,
+            "total_cost_cr": (payroll + hiring + team + severance) / LAKHS_PER_CRORE,
+            "value_lost_cr": pay_of_empty * world.seat_value_multiple / LAKHS_PER_CRORE,
+            "pay_saved_cr": pay_of_empty / LAKHS_PER_CRORE,
+        }
+        for name, value in values.items():
+            history[name][row] = value
+    return history

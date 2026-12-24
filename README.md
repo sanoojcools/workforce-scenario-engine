@@ -1,85 +1,94 @@
 # Workforce Scenario Engine
 
-Open-source 12-month workforce planner that tests whether a headcount plan is actually possible — not just a single-point Excel estimate.
+**Can this hiring plan actually happen?** You say how many people you need and by when. The engine plays out the next 12 months hundreds of times and tells you how often your plan gets there, what is in the way, and the cheapest plan that would.
 
-**Built by Sanuj Krishnan, an HR leader and Work Engineering builder, for VCs, operators, and senior HR/CFO leaders.**
+Built by Sanuj Krishnan, an HR leader with 16+ years in the field.
 
-[![Streamlit](https://img.shields.io/badge/Built_with-Streamlit-FF4B4B)](https://streamlit.io)
-[![Monte Carlo](https://img.shields.io/badge/Engine-Monte_Carlo_1000_runs-blue)]()
-[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![CI](https://github.com/sanoojcools/workforce-scenario-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/sanoojcools/workforce-scenario-engine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
-Live demo: [https://sanoojcools-workforce-scenario-engine-app-2lrssf.streamlit.app](https://sanoojcools-workforce-scenario-engine-app-2lrssf.streamlit.app)
+**[Open the live demo](https://sanoojcools-workforce-scenario-engine-app-2lrssf.streamlit.app)**. It uses a made-up company of 500. If it is asleep, press the wake button and give it a minute.
 
-Streamlit Cloud public visibility is toggled in the owner's Streamlit Cloud settings. If the demo URL does not load, run the app locally.
+## Why
 
----
+Most headcount plans are a number in a spreadsheet. They assume approved seats become people. In practice a seat waits for approval, waits for a recruiter, waits out a notice period, and sometimes the person who accepted never turns up. Meanwhile others resign.
 
-## Why this exists
+This engine follows every seat through those steps.
 
-Headcount plans often ignore whether the organisation can survive attrition, hire through recruiter capacity, and pay the resulting payroll path. This engine simulates those constraints for 12 months, with a seeded Monte Carlo fan and a Pareto search over alternative plans.
+## What it answers
 
-## What the app actually does
+| Question | Where |
+|---|---|
+| Will we reach the number, and how sure are we? | Headcount |
+| What is stopping us: recruiters, notice, dropouts, attrition, approvals? | What's in the way |
+| What is the cheapest plan that works? | Cheapest plan |
+| How do the options compare in the same futures? | Compare plans |
+| Which groups are likely to lose people, and is a retention spend worth it? | Where people leave |
+| What will the CFO ask me? | The CFO's questions |
+| What do I take to the board? | Board brief (one page) |
 
-- **Weibull survival + Cox-style hazard ratios** for annual attrition probability. Gender is not a model input.
-- **Talent supply chain:** `capacity = floor(recruiters × reqs/recruiter × offer accept rate)`. Unfilled roles carry forward as open backlog.
-- **Cost units:** annual payroll in ₹ Cr/yr and monthly run-rate in ₹ Cr/mo, with salary inflation compounding over the horizon.
-- **Retention ROI optimizer** using flight-risk flags and a 2.5-month cost-of-vacancy assumption.
-- **Pareto search** over seeded trials (min monthly cost, max headcount, min High/Critical risk).
-- **Monte Carlo 1,000 runs** with a P10 / P50 / P90 headcount fan chart.
-- **Executive presets:** Status Quo, Growth, Cost Optimization.
-- **Side-by-side comparison** of Status Quo vs the selected scenario.
-- **Assumptions & Methodology** panel with the exact equations.
-- **CSV and PNG / zip export** of the trajectory, comparison table, and charts.
-- **CSV upload validation** via `validate_csv()` and a 10 MB `MAX_UPLOAD_MB` limit.
+## Try it in a minute
 
-The default landing view uses the feasible **Status Quo** preset on synthetic 500-person data, so the app does not open on an unexplained capacity-breach error.
+1. Open the demo. Read the sentence at the top.
+2. In the side panel, set recruiters to 2. Watch the chance fall.
+3. Choose **What's in the way**. Recruiters should now be at the top.
+4. Choose **Cheapest plan** and press **Find it**.
 
-## Demo in 30 seconds
+## How far to trust it
 
-1. Keep the synthetic demo 500 (no PII).
-2. Click **Growth** or **Cost Optimization** and read the comparison table.
-3. Lower Recruiters to 2 to create an explicit hiring-bottleneck stress test.
-4. Open **Retention ROI**, then run **Monte Carlo 1000** to see the fan chart.
-5. Export the trajectory CSV or report bundle.
+- **Tested on real numbers, for one input.** Using last year's attrition to plan next year missed by 4.4 points on average at Infosys, TCS, HCLTech and Wipro. The engine's 80% range held the real figure 13 times out of 17. It missed the 2022 boom and the 2024 slowdown. [Full result](docs/BACKTEST.md).
+- **Not tested on real numbers:** the headcount, cost and plan results. The best test is your own history.
+- **Assumptions are labelled.** Notice, dropouts, recruiter output and the worth of a seat are starting values to replace. [Method and assumptions](docs/METHOD.md).
+- **Groups only.** It never names a person or scores an individual, and never reads gender or age.
 
-## Run locally
+## Your own data
+
+Upload a CSV with these columns. Anything else in the file is dropped.
+
+| Column | Values |
+|---|---|
+| `level` | L3, L4, L5, L6, L7, L8 |
+| `department` | any text |
+| `tenure_months` | number |
+| `performance_rating` | LE (Low), ME (Meets), EE (Exceeds), GE (Greatly Exceeds) |
+| `salary_lakhs` | yearly pay in ₹ lakh |
+| `promotion_readiness` | Not Ready, Ready Now, Ready 1-2Y, Ready 2+Y |
+
+Please leave out names and IDs. See [SECURITY.md](SECURITY.md).
+
+## Run it yourself
 
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
-# open http://localhost:8501
 ```
 
-```bash
-python -m pytest -q
+Checks: `pip install -r requirements-dev.txt`, then `python -m pytest -q`.
+
+## Live AI answers (optional, off by default)
+
+The CFO's questions are built from your results and need no AI. If you also want Claude or Kimi to answer typed questions, add this to your Streamlit secrets:
+
+```toml
+AI_ENABLED = "true"
+ANTHROPIC_API_KEY = "..."   # and/or
+KIMI_API_KEY = "..."
 ```
 
-## CSV schema (optional upload)
+Every visitor's question is billed to your key. The app allows 8 a visit and 100 a day, and the daily count restarts if the app restarts. Set a spending limit with the provider as well. The AI never calculates: it is given the totals, told to use only those, and any number it invents is flagged.
 
-Required: `level, department, tenure_months, performance_rating, salary_lakhs, promotion_readiness`
-
-Optional: `age, gender, employee_id, revenue_per_fte_lakh`
-
-`salary_lakhs` is annual CTC in lakhs. Uploads larger than 10 MB or missing required columns are rejected with a clear error.
-
-## Reproducibility
-
-Every generator, simulation, Monte Carlo, and Pareto search uses `numpy.random.default_rng(seed)`. Set the seed in the sidebar. The same seed, roster, and levers reproduce the same trajectory.
-
-## Project layout
+## The code
 
 ```
-app.py                 Streamlit UI
-src/                   simulation, survival, validation, Monte Carlo, Pareto
-tests/                 pytest suite
-.github/workflows/     CI
+app.py                  screens
+src/simulator.py        one possible year, seat by seat
+src/futures.py          many possible years
+src/plan_search.py      cheapest plan, obstacles, tornado
+src/attrition_model.py  risk pinned to the rate you enter
+src/people_risk.py      group risk and retention spend
+src/cfo.py              sceptical CFO
+src/brief.py            board brief
+src/backtest.py         test on published company figures
 ```
 
-## About the builder
-
-**Sanuj Krishnan** — HR leader and Work Engineering builder. This project connects people strategy, capacity math, and decision-grade simulation.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+MIT licence.

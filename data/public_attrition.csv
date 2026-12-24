@@ -1,0 +1,22 @@
+company,year_ending_march,attrition_pct,headcount,source
+Infosys,2021,10.9,259619,Infosys fact sheet Q4 FY22 (infosys.com)
+Infosys,2022,27.7,314015,Infosys fact sheet Q4 FY22 (infosys.com)
+Infosys,2023,20.9,343234,Infosys fact sheet Q4 FY24 (infosys.com)
+Infosys,2024,12.6,317240,Infosys fact sheet Q4 FY24 (infosys.com)
+Infosys,2025,14.1,323578,Infosys fact sheet Q4 FY25 (infosys.com)
+Infosys,2026,12.6,328594,Infosys fact sheet Q4 FY26 (infosys.com)
+TCS,2021,7.2,488649,TCS Q4 FY21 press release (tcs.com)
+TCS,2022,17.4,592195,TCS Q4 FY22 results as reported by Rediff
+TCS,2023,20.1,614795,TCS annual report 2022-23 (tcs.com)
+TCS,2024,12.5,601546,TCS annual report 2023-24 (tcs.com)
+TCS,2025,13.3,607979,TCS Q4 FY25 press release (tcs.com)
+TCS,2026,13.7,584519,TCS Q4 FY26 press release (tcs.com) and NDTV Profit
+HCLTech,2022,21.9,208877,HCLTech investor release Q4 FY22
+HCLTech,2023,19.5,225944,HCLTech investor release Q4 FY23
+HCLTech,2024,12.4,227481,HCLTech investor release Q4 FY24
+HCLTech,2025,13.0,223420,HCLTech investor release Q4 FY25
+HCLTech,2026,12.5,227181,HCLTech investor release Q4 FY26
+Wipro,2023,19.2,,Wipro Q4 FY23 results as reported by Mint
+Wipro,2024,14.2,,Wipro Q4 FY24 press release
+Wipro,2025,15.0,,Wipro Q4 FY25 press release
+Wipro,2026,13.8,,Wipro Q4 FY26 press release

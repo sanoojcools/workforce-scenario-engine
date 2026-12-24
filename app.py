@@ -1,520 +1,508 @@
-"""Workforce Scenario Engine — thin Streamlit UI over the src/ package."""
+"""Workforce Scenario Engine: can this hiring plan actually happen? Screens only, no maths here."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from src.comparison import comparison_table, scenario_kpis
+from src import cfo
+from src.attrition_model import CalibrationError
+from src.brief import board_brief
 from src.constants import (
     DEFAULT_SEED,
+    GITHUB_REPO_URL,
+    LEVELS,
     MAX_UPLOAD_MB,
-    MONTE_CARLO_RUNS,
-    STREAMLIT_DEMO_URL,
+    MIN_GROUP_SIZE,
+    REQUIRED_COLS,
 )
 from src.data_generator import generate_demo_data
-from src.export import dataframe_csv_bytes, figure_png_bytes, report_bundle_bytes
-from src.methodology import methodology_markdown
-from src.monte_carlo import run_monte_carlo
-from src.pareto import cheapest_pareto_hitting_target, run_pareto_search
-from src.presets import DEFAULT_PRESET, PRESETS
-from src.retention import retention_roi, select_retention_target
-from src.simulator import WorkforceSimulator, hiring_capacity
+from src.futures import Uncertainty, bands, draw_worlds, run_futures
+from src.people_risk import average_months_empty, by_group, retention_case
+from src.plan import DEFAULT_PRESET, PRESETS, Plan, World, preset_for
+from src.plan_search import Goal, find_cheapest, what_matters_most, whats_blocking
+from src.simulator import CUT_BASES, Roster
+from src.summary import one_line_why, summarise, verdict
 from src.validation import CsvValidationError, validate_csv
-from src.attrition_model import compute_attrition_probability
 
-st.set_page_config(
-    page_title="Workforce Scenario Engine",
-    layout="wide",
-    page_icon="🧬",
-)
+BLUE, AMBER, GREY = "#1f6fb5", "#c2410c", "#94a3b8"
+ANYONE = "Everyone"
+VIEWS = [
+    "Headcount",
+    "What's in the way",
+    "Cheapest plan",
+    "Compare plans",
+    "Where people leave",
+    "The CFO's questions",
+    "Board brief",
+    "How it works",
+]
+state = st.session_state
 
-
-def _init_state():
-    if st.session_state.get("_initialized"):
-        return
-    for key, value in PRESETS[DEFAULT_PRESET].items():
-        st.session_state.setdefault(key, value)
-    st.session_state.setdefault("seed", DEFAULT_SEED)
-    st.session_state.setdefault("active_preset", DEFAULT_PRESET)
-    st.session_state.setdefault("demo_n", 500)
-    st.session_state._initialized = True
+st.set_page_config(page_title="Workforce Scenario Engine", page_icon="📈", layout="wide")
 
 
-def _apply_preset(name: str):
-    for key, value in PRESETS[name].items():
-        st.session_state[key] = value
-    st.session_state.active_preset = name
-    st.session_state.pareto_results = None
-    st.session_state.mc_results = None
-
-
-_init_state()
-
-st.info(
-    "Privacy first: the default dataset is synthetic. Do not upload real PII. "
-    "Uploads are validated in-session and never stored.",
-    icon="🛡️",
-)
-
-with st.sidebar:
-    st.header("Executive presets")
-    st.button("Status Quo", width="stretch", on_click=_apply_preset, args=("Status Quo",))
-    st.button("Growth", width="stretch", on_click=_apply_preset, args=("Growth",))
-    st.button(
-        "Cost Optimization", width="stretch", on_click=_apply_preset, args=("Cost Optimization",)
-    )
-    st.caption(f"Active preset: **{st.session_state.active_preset}**")
-
-    st.header("Reproducibility")
-    seed = st.number_input("Random seed", min_value=0, max_value=1_000_000, step=1, key="seed")
-
-    st.header("Core levers")
-    planned_hires = st.slider("Planned growth hires / month", 0, 50, key="planned_hires")
-    promotion_rate = st.slider("Promotion rate", 0.0, 0.3, step=0.01, key="promotion_rate")
-    salary_inflation = st.slider("Salary inflation %", 0, 20, key="salary_inflation")
-    attrition_multiplier = st.slider(
-        "Attrition multiplier", 0.5, 1.8, step=0.1, key="attrition_multiplier"
-    )
-    backfill_delay = st.slider("Backfill delay (months)", 0, 6, key="backfill_delay")
-    promo_bump = st.slider("Promo bump %", 0, 30, key="promo_bump")
-    cost_per_hire = st.slider("Cost per hire (lakhs)", 0, 10, key="cost_per_hire")
-    promotion_cycle = st.slider("Promo cycle (months)", 1, 12, key="promotion_cycle")
-
-    st.header("Talent supply chain")
-    recruiters = st.slider("Recruiters", 1, 20, key="recruiters")
-    req_per_recruiter = st.slider("Reqs / recruiter / month", 1, 10, key="req_per_recruiter")
-    offer_accept_rate = st.slider(
-        "Offer accept rate", 0.3, 1.0, step=0.05, key="offer_accept_rate"
-    )
-    revenue_per_fte_lakh = st.slider("Revenue / FTE / month (lakhs)", 1, 50, key="revenue_per_fte_lakh")
-    enable_cascade = st.checkbox("Enable attrition cascade", key="enable_cascade")
-    capacity = hiring_capacity(recruiters, req_per_recruiter, offer_accept_rate)
-    st.caption(
-        f"Hiring capacity = {recruiters} × {req_per_recruiter} × {offer_accept_rate:.0%} "
-        f"= **{capacity} hires/month**"
-    )
-
-    st.header("Hiring mix")
-    hire_l3 = st.slider("L3 %", 0, 100, key="hire_l3")
-    hire_l4 = st.slider("L4 %", 0, 100, key="hire_l4")
-    hire_l5 = st.slider("L5 %", 0, 100, key="hire_l5")
-    hire_l6 = st.slider("L6 %", 0, 100, key="hire_l6")
-
-    st.header("Restructuring")
-    restructure_enabled = st.checkbox("Enable restructuring", key="restructure_enabled")
-    cut_count = st.slider("Cut count", 0, 200, key="cut_count")
-    severance_months = st.slider("Severance months", 0, 12, key="severance_months")
-
-    st.header("Data source")
-    uploaded_file = st.file_uploader(
-        f"Upload CSV (max {MAX_UPLOAD_MB} MB)",
-        type=["csv"],
-        help="Required columns: level, department, tenure_months, performance_rating, salary_lakhs, promotion_readiness",
-    )
+# ---------- Work that is worth remembering between clicks ----------
 
 
 @st.cache_data(show_spinner=False)
-def _demo_frame(n: int, seed: int):
-    return generate_demo_data(n=n, random_seed=seed)
+def demo_roster() -> pd.DataFrame:
+    return generate_demo_data(500, DEFAULT_SEED)
 
 
-data_error = None
-if uploaded_file is not None:
+def futures_for(people: int) -> int:
+    return 300 if people <= 2_000 else 120 if people <= 8_000 else 60
+
+
+@st.cache_data(show_spinner="Playing out the year…", max_entries=24)
+def cached_runs(frame, plan, world, unsure, seed, n):
+    return run_futures(Roster.from_frame(frame), plan, draw_worlds(world, n, seed, unsure))
+
+
+@st.cache_data(show_spinner="Taking away one obstacle at a time…", max_entries=12)
+def cached_blockers(frame, plan, world, unsure, goal, seed, n):
+    worlds = draw_worlds(world, n, seed, unsure)
+    return whats_blocking(Roster.from_frame(frame), plan, world, worlds, goal)
+
+
+@st.cache_data(show_spinner="Testing each input…", max_entries=12)
+def cached_tornado(frame, plan, world, unsure, goal, seed, n):
+    return what_matters_most(Roster.from_frame(frame), plan, world, unsure, goal, seed, n)
+
+
+@st.cache_resource
+def daily_limit() -> cfo.DailyLimit:
+    return cfo.DailyLimit()
+
+
+# ---------- Settings ----------
+
+
+def load_preset(name: str, people: int) -> None:
+    plan, target = preset_for(name, people)
+    state.update(
+        growth_hires=plan.growth_hires_per_month,
+        recruiters=plan.recruiters,
+        approval_months=plan.backfill_approval_months,
+        promotion_pct=int(round(plan.promotion_rate * 100)),
+        cut_count=plan.cut_count,
+        target=target,
+        preset=name,
+    )
+
+
+def use_found_plan() -> None:
+    plan = state.found["result"].plan
+    state.update(
+        growth_hires=plan.growth_hires_per_month,
+        recruiters=plan.recruiters,
+        approval_months=plan.backfill_approval_months,
+        preset="Cheapest plan found",
+    )
+
+
+with st.sidebar:
+    st.header("Your people")
+    upload = st.file_uploader(
+        f"Upload a CSV (up to {MAX_UPLOAD_MB} MB)",
+        type=["csv"],
+        help="Needs: " + ", ".join(REQUIRED_COLS) + ". Every other column is ignored and dropped.",
+    )
+    st.download_button(
+        "Get a sample CSV",
+        demo_roster().head(25).drop(columns="employee_id").to_csv(index=False),
+        "sample_roster.csv",
+        "text/csv",
+        key="sample_csv",
+    )
+
+sample, upload_problem, frame = True, None, demo_roster()
+if upload is not None:
     try:
-        df = validate_csv(uploaded_file, max_upload_mb=MAX_UPLOAD_MB)
-        df = compute_attrition_probability(df)
-        st.sidebar.success(f"Loaded {len(df)} rows from CSV")
+        frame, sample = validate_csv(upload), False
     except CsvValidationError as exc:
-        data_error = str(exc)
-        df = _demo_frame(500, int(seed))
-        st.sidebar.error(data_error)
-else:
-    df = _demo_frame(500, int(seed))
-    st.sidebar.success("Demo 500 loaded (synthetic)")
+        upload_problem = str(exc)
+people = len(frame)
+roster_id = "sample" if sample else f"{upload.name}-{people}"
+if state.get("roster_id") != roster_id:
+    # New people, so size the plan and target to them.
+    load_preset(DEFAULT_PRESET, people)
+    state.pipeline = int(round(people * 0.04))
+    state.roster_id = roster_id
+    state.pop("found", None)
 
-if data_error:
-    st.error(f"CSV upload rejected: {data_error} Showing the synthetic demo instead.")
+with st.sidebar:
+    st.header("Start from")
+    for name in PRESETS:
+        st.button(
+            name, key=f"preset_{name}", width="stretch", on_click=load_preset, args=(name, people)
+        )
 
-hire_dist = {"L3": hire_l3, "L4": hire_l4, "L5": hire_l5, "L6": hire_l6}
-params = {
-    "planned_hires_per_month": int(planned_hires),
-    "promotion_rate": float(promotion_rate),
-    "salary_inflation": float(salary_inflation),
-    "attrition_multiplier": float(attrition_multiplier),
-    "hire_dist": hire_dist,
-    "promo_bump_pct": float(promo_bump),
-    "backfill_delay": int(backfill_delay),
-    "cost_per_hire_lakhs": float(cost_per_hire),
-    "promotion_cycle_months": int(promotion_cycle),
-    "recruiters": int(recruiters),
-    "req_per_recruiter": int(req_per_recruiter),
-    "offer_accept_rate": float(offer_accept_rate),
-    "revenue_per_fte_lakh": float(revenue_per_fte_lakh),
-    "enable_cascade": bool(enable_cascade),
-}
-restruct_cfg = (
-    {
-        "enabled": True,
-        "cut_count": int(cut_count),
-        "criteria": "performance",
-        "protected_levels": [],
-        "protected_depts": [],
-        "severance_months": int(severance_months),
-        "spread_months": 1,
-        "backfill": False,
-    }
-    if restructure_enabled
-    else None
+    st.header("The goal")
+    target = st.number_input("Headcount you need", 1, 100_000, step=5, key="target")
+    by_month = st.slider("By month", 1, 12, 12, key="by_month")
+    confidence = st.slider("How sure you want to be (%)", 50, 95, 80, 5, key="confidence_pct")
+
+    st.header("What you decide")
+    growth = st.number_input("New seats a month", 0, 5_000, step=1, key="growth_hires")
+    recruiters = st.number_input("Recruiters", 0, 2_000, step=1, key="recruiters")
+    approval = st.slider("Months to approve a replacement", 0, 6, key="approval_months")
+    with st.expander("Levels to hire, promotions and cuts"):
+        mix = {
+            level: st.slider(f"{level} share of new seats", 0, 100, share, 5, key=f"mix_{level}")
+            for level, share in zip(LEVELS, [40, 30, 20, 10, 0, 0])
+        }
+        promotion_pct = st.slider(
+            "Promoted each round (% of those ready)", 0, 30, key="promotion_pct"
+        )
+        cut_count = st.number_input("People to cut", 0, 50_000, step=5, key="cut_count")
+        cut_basis = st.selectbox("Cut who?", CUT_BASES, key="cut_basis")
+        cut_months = st.slider("Spread cuts over (months)", 1, 6, 1, key="cut_months")
+        severance = st.slider("Severance (months of pay)", 0, 12, 3, key="severance")
+
+    st.header("What is true of your company")
+    attrition_pct = st.slider(
+        "Yearly attrition (%)", 0, 80, 18, key="attrition_pct",
+        help="People who resigned in the last 12 months ÷ average headcount.",
+    )
+    first_year_pct = st.slider(
+        "New joiners who leave within a year (%)", 0, 90, 25, key="first_year_pct"
+    )
+    offers = st.slider("Offers per recruiter a month", 0.5, 10.0, 3.0, 0.5, key="offers")
+    accept_pct = st.slider("Offers accepted (%)", 10, 100, 75, 5, key="accept_pct")
+    notice = st.slider("Notice period (months)", 0, 4, 2, key="notice_months")
+    dropout_pct = st.slider("Accept, then never join (%)", 0, 60, 20, 5, key="dropout_pct")
+    pipeline = st.number_input(
+        "Offers already accepted, not joined yet", 0, 10_000, step=1, key="pipeline"
+    )
+    with st.expander("Money and other assumptions"):
+        inflation = st.slider("Pay rise a year (%)", 0, 20, 6, key="inflation")
+        hire_cost = st.number_input("Cost per hire (₹ lakh)", 0.0, 50.0, 2.0, 0.5, key="hire_cost")
+        recruiter_cost = st.number_input(
+            "Cost of a recruiter (₹ lakh a year)", 0.0, 100.0, 12.0, 1.0, key="recruiter_cost"
+        )
+        seat_value = st.slider(
+            "Worth of a seat (× its pay)", 1.0, 4.0, 1.5, 0.1, key="seat_value",
+            help="An assumption. At 1.0, an empty seat costs nothing overall.",
+        )
+        uplift = st.slider("Extra resignations after cuts (%)", 0, 100, 25, 5, key="uplift")
+        groups = st.checkbox("Let risk differ between groups", True, key="groups")
+        contagion = st.checkbox("Let a bad month in a team trigger more exits", key="contagion")
+        spread = st.slider(
+            "How far attrition could move from your figure", 0.0, 0.6, 0.39, 0.01, key="spread",
+            help="0.39 is what four Indian IT firms showed from 2021 to 2026. "
+            "In the calm years since 2024 it was nearer 0.07.",
+        )
+        seed = st.number_input("Seed (same seed, same answer)", 0, 1_000_000, DEFAULT_SEED, key="seed")
+
+plan = Plan(
+    growth_hires_per_month=int(growth),
+    recruiters=int(recruiters),
+    backfill_approval_months=int(approval),
+    hire_mix=mix,
+    promotion_rate=promotion_pct / 100,
+    cut_count=int(cut_count),
+    cut_basis=cut_basis,
+    cut_spread_months=int(cut_months),
+    severance_months=float(severance),
 )
-
-sim = WorkforceSimulator(df, seed=int(seed))
-hist, final_df, total_sev, total_re = sim.run_scenario(**params, restructuring=restruct_cfg)
-
-baseline_preset = PRESETS["Status Quo"]
-baseline_params = {
-    "planned_hires_per_month": baseline_preset["planned_hires"],
-    "promotion_rate": baseline_preset["promotion_rate"],
-    "salary_inflation": baseline_preset["salary_inflation"],
-    "attrition_multiplier": baseline_preset["attrition_multiplier"],
-    "hire_dist": {
-        "L3": baseline_preset["hire_l3"],
-        "L4": baseline_preset["hire_l4"],
-        "L5": baseline_preset["hire_l5"],
-        "L6": baseline_preset["hire_l6"],
-    },
-    "promo_bump_pct": baseline_preset["promo_bump"],
-    "backfill_delay": baseline_preset["backfill_delay"],
-    "cost_per_hire_lakhs": baseline_preset["cost_per_hire"],
-    "promotion_cycle_months": baseline_preset["promotion_cycle"],
-    "recruiters": baseline_preset["recruiters"],
-    "req_per_recruiter": baseline_preset["req_per_recruiter"],
-    "offer_accept_rate": baseline_preset["offer_accept_rate"],
-    "revenue_per_fte_lakh": baseline_preset["revenue_per_fte_lakh"],
-    "enable_cascade": baseline_preset["enable_cascade"],
-}
-base_hist, _, _, _ = sim.run_scenario(**baseline_params, restructuring=None, seed=int(seed))
-baseline_kpis = scenario_kpis(base_hist, len(df))
-selected_kpis = scenario_kpis(hist, len(df))
-compare_df = comparison_table(baseline_kpis, selected_kpis)
-
-st.title("Workforce Scenario Engine")
-st.caption(
-    "Decision-grade 12-month workforce simulation: Weibull survival, recruiter capacity, "
-    "vacancy carry-forward, seeded Monte Carlo, and Pareto search. "
-    f"Live demo: {STREAMLIT_DEMO_URL}"
+world = World(
+    annual_attrition=attrition_pct / 100,
+    first_year_attrition=first_year_pct / 100,
+    use_group_differences=groups,
+    offers_per_recruiter=float(offers),
+    offer_accept_rate=accept_pct / 100,
+    notice_months=int(notice),
+    offer_dropout_rate=dropout_pct / 100,
+    joiners_in_pipeline=int(pipeline),
+    salary_inflation_pct=float(inflation),
+    cost_per_hire_lakhs=float(hire_cost),
+    recruiter_cost_lakhs=float(recruiter_cost),
+    seat_value_multiple=float(seat_value),
+    survivor_uplift=uplift / 100,
+    contagion=contagion,
 )
+unsure = Uncertainty(attrition_spread=float(spread))
+goal = Goal(int(target), int(by_month), confidence / 100)
+n_futures = futures_for(people)
+seed = int(seed)
 
-k1, k2, k3 = st.columns(3)
-k1.metric("Final HC", int(hist["headcount"].iloc[-1]), int(hist["headcount"].iloc[-1] - len(df)))
-k2.metric("Effective HC", f"{hist['effective_headcount'].iloc[-1]:.0f}")
-k3.metric("Unfilled backlog", int(hist["unfilled_backlog"].iloc[-1]))
-k4, k5, k6 = st.columns(3)
-k4.metric("Annual payroll", f"₹{hist['annual_payroll_cr'].iloc[-1]:.2f} Cr/yr")
-k5.metric("Monthly run-rate", f"₹{hist['monthly_run_rate_cr'].iloc[-1]:.2f} Cr/mo")
-k6.metric("CoV lost", f"₹{hist['cov_lakhs'].iloc[-1]:.0f} L")
 
-final_backlog = int(hist["unfilled_backlog"].iloc[-1])
-peak_backlog = int(hist["unfilled_backlog"].max())
-if peak_backlog > 0:
-    st.warning(
-        f"Hiring bottleneck: peak open backlog {peak_backlog} roles; "
-        f"month-12 backlog {final_backlog}. Capacity is {capacity} hires/month. "
-        "This is a capacity constraint, not a data error. Raise recruiters, reqs, or accept rate, "
-        "or lower planned hires / backfill demand."
-    )
-else:
-    st.success(
-        f"Feasible plan under current capacity ({capacity} hires/month). "
-        "Open backlog stayed at 0 for the 12-month horizon."
-    )
+# ---------- The answer ----------
 
-st.subheader("Headcount and hiring trajectory")
-col1, col2 = st.columns(2)
-with col1:
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=hist["month"], y=hist["headcount"], name="Headcount", line=dict(width=3)))
-    fig.add_trace(
-        go.Scatter(
-            x=hist["month"],
-            y=hist["effective_headcount"],
-            name="Effective HC (ramped)",
-            line=dict(dash="dash"),
-        )
-    )
-    fig.update_layout(
-        title="Headcount vs effective capacity",
-        height=350,
-        template="plotly_white",
-        xaxis_title="Month",
-        yaxis_title="People",
-    )
-    st.plotly_chart(fig, width="stretch")
-with col2:
-    fig2 = go.Figure()
-    fig2.add_trace(go.Bar(x=hist["month"], y=hist["hires"], name="Hired"))
-    fig2.add_trace(go.Bar(x=hist["month"], y=hist["unfilled_backlog"], name="Open backlog"))
-    fig2.update_layout(
-        title="Hires vs carried-forward backlog",
-        barmode="group",
-        height=350,
-        template="plotly_white",
-        xaxis_title="Month",
-    )
-    st.plotly_chart(fig2, width="stretch")
+st.caption("Workforce Scenario Engine" + (" · sample company, no real people" if sample else ""))
+st.title("Can this hiring plan actually happen?")
+if upload_problem:
+    st.error(f"That file was not used. {upload_problem} Showing the sample company instead.")
+if not sample:
+    st.info("Your file is used only in this session and is not saved. Please don't upload names or IDs.")
 
-st.subheader("Side-by-side scenario comparison")
-st.caption("Baseline is the Status Quo preset on the same roster and seed. Selected is the current lever set.")
-st.dataframe(compare_df, width="stretch", hide_index=True)
-
-st.divider()
-st.header("Survival attrition and retention ROI")
-risk_df = final_df.sort_values("attrition_probability", ascending=False).head(20)
-st.markdown("**Top 20 flight risks (Weibull survival + Cox-style hazard ratios)**")
-st.dataframe(
-    risk_df[
-        [
-            "employee_id",
-            "level",
-            "department",
-            "performance_rating",
-            "tenure_months",
-            "compa_ratio",
-            "weibull_hazard",
-            "attrition_probability",
-            "attrition_risk_bucket",
-            "is_regrettable",
-        ]
-    ],
-    width="stretch",
-    hide_index=True,
-)
-
-ret_col1, ret_col2, ret_col3 = st.columns(3)
-with ret_col1:
-    bonus_pool_lakh = st.slider("Retention bonus per person (lakh)", 1, 10, 3)
-    uplift = st.slider("P(prevent) uplift if bonus given", 0.1, 0.8, 0.4)
-with ret_col2:
-    target_group = st.selectbox(
-        "Target",
-        ["High+Critical All", "High+Critical Regrettable", "Critical Only", "Ready Now High Risk"],
-    )
-    target_df = select_retention_target(final_df, target_group)
-    st.metric("Eligible", len(target_df))
-with ret_col3:
-    roi = retention_roi(target_df, bonus_pool_lakh, uplift, revenue_per_fte_lakh)
-    st.metric("Expected saves", f"{roi['expected_saves']:.1f} people")
-    st.metric("Cost", f"₹{roi['cost_lakhs']:.0f} L")
-    st.metric("ROI", f"{roi['roi_pct']:.0f}%", f"Net ₹{roi['net_lakhs']:.0f} L")
-    st.caption(
-        f"CoV = {roi['avg_cov_lakhs']:.0f} L per exit (2.5 months of revenue). "
-        f"Uplift {uplift * 100:.0f}%."
-    )
-
-if enable_cascade:
-    dept_risk = final_df.groupby("department")["attrition_probability"].mean().sort_values(ascending=False)
-    st.info(
-        f"Cascade is on. Highest average risk: {dept_risk.index[0]} "
-        f"({dept_risk.iloc[0] * 100:.1f}%). If a department has >2 exits in a month, "
-        "next-month leave probability is multiplied by 1.4."
-    )
-
-st.divider()
-st.header("Pareto frontier search")
-st.markdown("Search 50–500 seeded trials and keep non-dominated plans on cost, headcount, and risk.")
-p_col1, p_col2, p_col3 = st.columns(3)
-with p_col1:
-    n_trials = st.slider("Trials", 50, 500, 200, step=50)
-    target_hc_input = st.number_input("Target HC", value=int(len(df) * 1.1))
-with p_col2:
-    max_cost_input = st.number_input(
-        "Max monthly cost (₹ Cr)", value=float(hist["monthly_cost_cr"].iloc[-1] * 1.2)
-    )
-with p_col3:
-    run_pareto = st.button("Run Pareto search", type="primary")
-
-if "pareto_results" not in st.session_state:
-    st.session_state.pareto_results = None
-
-if run_pareto:
-    with st.spinner(f"Running {n_trials} seeded scenarios..."):
-        st.session_state.pareto_results = run_pareto_search(
-            df,
-            params,
-            n_trials=n_trials,
-            seed=int(seed),
-            target_hc=target_hc_input,
-            max_cost=max_cost_input,
-        )
-
-if st.session_state.pareto_results is not None:
-    res_df = st.session_state.pareto_results["results"]
-    pareto_df = st.session_state.pareto_results["pareto"]
-    st.success(f"Found {len(pareto_df)} Pareto-optimal plans out of {len(res_df)}")
-    fig_p = go.Figure()
-    fig_p.add_trace(
-        go.Scatter(
-            x=res_df["final_cost"],
-            y=res_df["final_hc"],
-            mode="markers",
-            marker=dict(
-                color=res_df["risk_pct"],
-                colorscale="RdYlGn_r",
-                showscale=True,
-                colorbar=dict(title="Risk%"),
-                size=8,
-                opacity=0.5,
-            ),
-            name="All trials",
-        )
-    )
-    fig_p.add_trace(
-        go.Scatter(
-            x=pareto_df["final_cost"],
-            y=pareto_df["final_hc"],
-            mode="markers",
-            marker=dict(color="black", size=12, symbol="star"),
-            name="Pareto frontier",
-        )
-    )
-    fig_p.update_layout(
-        title="Pareto frontier: monthly cost vs headcount (color = risk %)",
-        xaxis_title="Monthly cost (₹ Cr)",
-        yaxis_title="Final headcount",
-        height=500,
-        template="plotly_white",
-    )
-    fig_p.add_hline(y=target_hc_input, line_dash="dot", annotation_text="Target HC")
-    fig_p.add_vline(x=max_cost_input, line_dash="dot", annotation_text="Max cost")
-    st.plotly_chart(fig_p, width="stretch")
-    st.dataframe(
-        pareto_df.sort_values("final_cost").head(5)[
-            ["planned_hires", "recruiters", "attrition_mult", "final_hc", "final_cost", "risk_pct", "unfilled", "cov"]
-        ],
-        width="stretch",
-        hide_index=True,
-    )
-    best = cheapest_pareto_hitting_target(pareto_df, target_hc_input)
-    if best is not None:
-        st.caption(
-            f"Cheapest Pareto plan hitting target HC: {int(best['planned_hires'])} hires/month, "
-            f"{int(best['recruiters'])} recruiters, HC {int(best['final_hc'])}, "
-            f"monthly cost ₹{best['final_cost']:.2f} Cr."
-        )
-    else:
-        st.caption("No Pareto plan currently hits the target headcount.")
-
-st.divider()
-st.header("Monte Carlo fan chart")
-st.caption(
-    f"{MONTE_CARLO_RUNS} seeded runs with hiring, attrition, recruiter, and accept-rate uncertainty. "
-    "The fan shows P10 / P50 / P90 headcount by month."
-)
-if "mc_results" not in st.session_state:
-    st.session_state.mc_results = None
-
-if st.button("Run Monte Carlo 1000"):
-    with st.spinner("Running 1,000 seeded Monte Carlo paths..."):
-        st.session_state.mc_results = run_monte_carlo(
-            df,
-            params,
-            n_runs=MONTE_CARLO_RUNS,
-            seed=int(seed),
-            restructuring=restruct_cfg,
-        )
-
-mc_fig = None
-if st.session_state.mc_results is not None:
-    mc = st.session_state.mc_results
-    mc_df = mc["runs"]
-    fan = mc["fan"]
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric(
-        "P50 HC",
-        int(mc_df["final_headcount"].median()),
-        f"P10 {int(mc_df['final_headcount'].quantile(0.1))} / P90 {int(mc_df['final_headcount'].quantile(0.9))}",
-    )
-    c2.metric("P50 monthly cost", f"₹{mc_df['final_cost'].median():.2f} Cr")
-    c3.metric("P50 CoV lost", f"₹{mc_df['cov'].median():.0f} L")
-    c4.metric("Wall clock", f"{mc['elapsed_seconds']:.2f} s")
-
-    mc_fig = go.Figure()
-    mc_fig.add_trace(
-        go.Scatter(
-            x=list(fan["month"]) + list(fan["month"][::-1]),
-            y=list(fan["hc_p90"]) + list(fan["hc_p10"][::-1]),
-            fill="toself",
-            fillcolor="rgba(31,119,180,0.18)",
-            line=dict(color="rgba(255,255,255,0)"),
-            name="P10–P90",
-            hoverinfo="skip",
-        )
-    )
-    mc_fig.add_trace(go.Scatter(x=fan["month"], y=fan["hc_p50"], name="P50", line=dict(width=3)))
-    mc_fig.add_trace(go.Scatter(x=fan["month"], y=fan["hc_p10"], name="P10", line=dict(dash="dot")))
-    mc_fig.add_trace(go.Scatter(x=fan["month"], y=fan["hc_p90"], name="P90", line=dict(dash="dot")))
-    mc_fig.update_layout(
-        title="Headcount fan chart (P10 / P50 / P90)",
-        xaxis_title="Month",
-        yaxis_title="Headcount",
-        height=380,
-        template="plotly_white",
-    )
-    st.plotly_chart(mc_fig, width="stretch")
-
-    fig_mc = go.Figure(data=[go.Histogram(x=mc_df["final_headcount"], nbinsx=40)])
-    fig_mc.update_layout(
-        title="Final headcount distribution",
-        xaxis_title="Month-12 headcount",
-        template="plotly_white",
-        height=320,
-    )
-    st.plotly_chart(fig_mc, width="stretch")
-
-st.divider()
-with st.expander("Assumptions & Methodology", expanded=True):
-    st.markdown(methodology_markdown())
-
-st.subheader("Export")
-ex1, ex2, ex3, ex4 = st.columns(4)
-ex1.download_button(
-    "Download trajectory CSV",
-    data=dataframe_csv_bytes(hist),
-    file_name="simulation_trajectory.csv",
-    mime="text/csv",
-    width="stretch",
-)
-ex2.download_button(
-    "Download comparison CSV",
-    data=dataframe_csv_bytes(compare_df),
-    file_name="scenario_comparison.csv",
-    mime="text/csv",
-    width="stretch",
-)
 try:
-    png_bytes = figure_png_bytes(fig)
-    ex3.download_button(
-        "Download headcount PNG",
-        data=png_bytes,
-        file_name="headcount_trajectory.png",
-        mime="image/png",
-        width="stretch",
+    runs = cached_runs(frame, plan, world, unsure, seed, n_futures)
+except (CalibrationError, ValueError) as exc:
+    st.error(f"These settings can't all be true. {exc}")
+    st.stop()
+
+roster = Roster.from_frame(frame)
+s = summarise(roster, plan, world, goal, runs)
+st.subheader(verdict(s))
+st.write(one_line_why(s))
+
+cards = st.columns(4)
+cards[0].metric("Chance of reaching it", f"{s['chance']:.0%}")
+cards[1].metric(
+    f"Typical headcount, month {s['by_month']}",
+    f"{s['headcount_typical']:,.0f}",
+    f"{s['headcount_typical'] - s['target']:+,.0f} against target",
+)
+cards[2].metric("People cost, 12 months", f"₹{s['cost_cr']:,.0f} Cr")
+cards[3].metric(
+    "Net loss from empty seats",
+    f"₹{s['net_lost_cr']:,.1f} Cr",
+    help="Output lost while seats are empty, less the pay saved. Depends on what a seat is worth.",
+)
+
+view = st.selectbox("Look at", VIEWS, key="view")
+
+
+def tidy(fig, height=380):
+    fig.update_layout(
+        height=height,
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
+        legend={"orientation": "h", "y": 1.12, "x": 0},
+        hovermode="x unified",
+        plot_bgcolor="rgba(0,0,0,0)",
     )
-except Exception:
-    ex3.caption("PNG export needs kaleido; CSV/HTML bundle still works.")
+    fig.update_xaxes(showgrid=False)
+    return fig
 
-figures = {"headcount_trajectory": fig, "hires_vs_backlog": fig2}
-if mc_fig is not None:
-    figures["monte_carlo_fan"] = mc_fig
-ex4.download_button(
-    "Download report bundle",
-    data=report_bundle_bytes(hist, compare_df, figures),
-    file_name="workforce_scenario_report.zip",
-    mime="application/zip",
-    width="stretch",
-)
 
-st.caption(
-    "Built by Sanuj Krishnan — HR leader and Work Engineering builder. "
-    "MIT licensed. Seeded, auditable, and synthetic-data first."
-)
+def chart(fig, key):
+    st.plotly_chart(fig, width="stretch", key=key, config={"displayModeBar": False})
+
+
+def headcount_chart(b):
+    fig = go.Figure()
+    fig.add_scatter(x=b["month"], y=b["high"], mode="lines", line={"width": 0},
+                    showlegend=False, name="High", hovertemplate="High %{y:,.0f}<extra></extra>")
+    fig.add_scatter(x=b["month"], y=b["low"], mode="lines", line={"width": 0}, fill="tonexty",
+                    fillcolor="rgba(31,111,181,0.16)", name="8 futures in 10",
+                    hovertemplate="Low %{y:,.0f}<extra></extra>")
+    fig.add_scatter(x=b["month"], y=b["mid"], mode="lines", line={"color": BLUE, "width": 2},
+                    name="Typical", hovertemplate="Typical %{y:,.0f}<extra></extra>")
+    fig.add_scatter(x=[goal.by_month], y=[goal.headcount], mode="markers+text",
+                    marker={"color": AMBER, "size": 12, "symbol": "diamond"}, name="Target",
+                    text=[f"Target {goal.headcount:,}"], textposition="top left",
+                    hovertemplate="Target %{y:,.0f}<extra></extra>")
+    fig.update_xaxes(title="Month", dtick=1)
+    fig.update_yaxes(title="People")
+    return tidy(fig)
+
+
+def blockers_table(t):
+    return pd.DataFrame(
+        {
+            "If this changed": t["If this changed"],
+            "People gained": t["extra_people"].map("{:+,.0f}".format),
+            "Chance of target": t["chance"].map("{:.0%}".format),
+            "Added cost (₹ Cr)": t["extra_cost_cr"].map("{:+,.1f}".format),
+        }
+    )
+
+
+def compare_table():
+    options = {"Your plan": plan}
+    options.update({name: preset_for(name, people)[0] for name in PRESETS})
+    rows = []
+    for name, option in options.items():
+        x = summarise(
+            roster, option, world, goal, cached_runs(frame, option, world, unsure, seed, n_futures)
+        )
+        rows.append(
+            {
+                "Plan": name,
+                "Chance of target": f"{x['chance']:.0%}",
+                "Typical headcount": f"{x['headcount_typical']:,.0f}",
+                "Bad case (1 in 10)": f"{x['headcount_low']:,.0f}",
+                "People cost (₹ Cr)": f"{x['cost_cr']:,.0f}",
+                "Average empty seats": f"{x['empty_seats_average']:,.0f}",
+                "Resignations": f"{x['resignations']:,.0f}",
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def show(df):
+    st.dataframe(df, hide_index=True, width="stretch")
+
+
+if view == "Headcount":
+    chart(headcount_chart(bands(runs["headcount"])), "headcount")
+    st.caption(f"{s['futures']} possible years. The shaded band leaves out the best and worst 1 in 10.")
+    st.markdown("**Where the empty seats are**")
+    seats = go.Figure()
+    for column, name, colour in [
+        ("seats_awaiting_approval", "Waiting for approval", GREY),
+        ("seats_open", "Waiting for a recruiter", AMBER),
+        ("seats_in_notice", "Accepted, serving notice", BLUE),
+    ]:
+        seats.add_bar(x=list(range(1, 13)), y=runs[column].mean(axis=0), name=name,
+                      marker={"color": colour, "line": {"color": "white", "width": 1}},
+                      hovertemplate="%{y:.1f}")
+    seats.update_layout(barmode="stack")
+    seats.update_xaxes(title="Month", dtick=1)
+    seats.update_yaxes(title="Seats, on average")
+    chart(tidy(seats, 320), "seats")
+    monthly = pd.DataFrame({k: v.mean(axis=0).round(3) for k, v in runs.items()})
+    st.download_button("Download the monthly averages (CSV)", monthly.to_csv(index=False),
+                       "monthly_averages.csv", "text/csv", key="monthly_csv")
+
+elif view == "What's in the way":
+    st.write("Each row takes away one obstacle, in the same futures, and leaves the rest alone.")
+    show(blockers_table(cached_blockers(frame, plan, world, unsure, goal, seed, n_futures // 2)))
+    st.markdown("**What you know least about**")
+    st.write("Headcount at your target month if one input lands at the low or high end of its likely range.")
+    tornado = cached_tornado(frame, plan, world, unsure, goal, seed, n_futures // 3).iloc[::-1]
+    fig = go.Figure()
+    for column, name, colour in [("at_low", "Input is low", BLUE), ("at_high", "Input is high", AMBER)]:
+        fig.add_bar(y=tornado["input"], x=tornado[column], orientation="h", name=name,
+                    marker={"color": colour}, hovertemplate="%{x:+.0f} people")
+    fig.update_layout(barmode="overlay")
+    fig = tidy(fig, 340)
+    fig.update_layout(hovermode="closest")
+    fig.update_xaxes(title="People, against your plan", zeroline=True, zerolinecolor="#475569")
+    fig.update_yaxes(automargin=True)
+    chart(fig, "tornado")
+
+elif view == "Cheapest plan":
+    st.write(
+        "Searches new seats, recruiters and approval speed for the cheapest plan that reaches "
+        f"**{goal.headcount:,} people by month {goal.by_month}** at least **{goal.confidence:.0%}** of the time. "
+        "It does not touch attrition or pay rises, because you can't simply choose those."
+    )
+    question = repr((roster_id, plan.hire_mix, plan.promotion_rate, plan.cut_count, plan.cut_basis,
+                     plan.cut_spread_months, plan.severance_months, world, unsure, goal, seed))
+    if st.button("Find it", type="primary", key="find_plan"):
+        bar = st.progress(0.0, "Trying plans. This takes up to a minute…")
+        n = futures_for(people)
+        result = find_cheapest(
+            roster, plan, world, unsure, goal, seed,
+            max_recruiters=max(30, 3 * plan.recruiters, people // 25),
+            n_search=min(80, n), n_check=n, progress=lambda f: bar.progress(min(f, 1.0)),
+        )
+        bar.empty()
+        state.found = {"question": question, "result": result}
+    found = state.get("found")
+    if found and found["question"] == question:
+        r, p = found["result"], found["result"].plan
+        plan_words = (
+            f"**{p.growth_hires_per_month} new seats a month, {p.recruiters} recruiters, "
+            f"{p.backfill_approval_months} month(s) to approve a replacement**"
+        )
+        if r.reached:
+            st.success(f"{plan_words}. It worked in {r.chance:.0%} of fresh futures and costs about "
+                       f"₹{r.cost_cr:,.0f} Cr for the year.")
+        else:
+            st.warning(f"No plan tried is that sure. The best was {plan_words}, which worked "
+                       f"{r.chance:.0%} of the time. Look at what's in the way, or move the goal.")
+        st.button("Use this plan", key="use_plan", on_click=use_found_plan)
+        if len(r.runners_up):
+            others = r.runners_up.copy()
+            others["Chance of reaching target"] = others["Chance of reaching target"].map("{:.0%}".format)
+            others["Cost for the year (Cr)"] = others["Cost for the year (Cr)"].map("₹{:,.1f}".format)
+            with st.expander(f"Close alternatives ({r.tried} plans tried)"):
+                show(others)
+
+elif view == "Compare plans":
+    st.write(f"All four face the same futures and the same goal: {goal.headcount:,} by month {goal.by_month}.")
+    show(compare_table())
+
+elif view == "Where people leave":
+    by = st.radio("Group by", ["department", "level", "department and level"], horizontal=True, key="by")
+    table, hidden = by_group(roster, world, by)
+    table["Likely to leave in 12 months"] = table["Likely to leave in 12 months"].map("{:.1f}".format)
+    table["Share"] = table["Share"].map("{:.0%}".format)
+    table["Median pay (lakhs)"] = table["Median pay (lakhs)"].map("{:,.1f}".format)
+    show(table)
+    note = "Groups only, never named people. How risk splits between groups is an assumption."
+    if hidden:
+        note += f" {hidden} people are in groups smaller than {MIN_GROUP_SIZE} and are not shown."
+    st.caption(note)
+    st.markdown("**Is a retention spend worth it?**")
+    c = st.columns(2)
+    who = c[0].selectbox("Department", [ANYONE, *roster.dept_names], key="keep_department")
+    band = c[1].selectbox("Level", [ANYONE, *LEVELS], key="keep_level")
+    spend = c[0].number_input("Spend per person (₹ lakh)", 0.0, 100.0, 1.0, 0.25, key="keep_spend")
+    prevented = c[1].slider("Exits you expect it to prevent (%)", 0, 80, 20, 5, key="keep_prevented")
+    case = retention_case(
+        roster, world, None if who == ANYONE else who, None if band == ANYONE else band,
+        float(spend), prevented / 100, average_months_empty(runs),
+    )
+    if case is None:
+        st.info(f"Fewer than {MIN_GROUP_SIZE} people are in that group, so no answer is shown.")
+    else:
+        worth = "pays for itself" if case["net_cr"] >= 0 else "does not pay for itself"
+        need = case["break_even_reduction"]
+        st.write(
+            f"Spending ₹{case['spend_cr']:.2f} Cr on {case['people']} people {worth}: it saves about "
+            f"₹{case['saved_cr']:.2f} Cr. "
+            + (f"It would need to prevent **{need:.0%}** of exits to break even."
+               if need <= 1 else "Even preventing every exit would not cover the cost.")
+        )
+
+elif view == "The CFO's questions":
+    st.write("The hardest fair questions about this plan, built from your numbers.")
+    for q in cfo.scripted_questions(s):
+        st.markdown(f"**{q['question']}**  \n{q['because']}")
+    keys = {p: cfo.read_setting(st.secrets, d["key"]) for p, d in cfo.PROVIDERS.items()}
+    ready = [p for p, key in keys.items() if key]
+    if cfo.is_on(cfo.read_setting(st.secrets, "AI_ENABLED")) and ready:
+        st.divider()
+        st.markdown("**Ask the CFO your own question**")
+        provider = st.radio("Answered by", ready, horizontal=True, key="provider")
+        asked = st.text_input("Your question", max_chars=cfo.MAX_QUESTION_CHARS, key="cfo_question")
+        st.caption("Only the totals on this page and your question are sent. No rows, no names.")
+        if st.button("Ask", key="ask_cfo"):
+            if state.get("asked", 0) >= cfo.MAX_PER_SESSION:
+                st.warning("That's the limit for one visit.")
+            elif not asked.strip():
+                st.warning("Type a question first.")
+            elif not daily_limit().take():
+                st.warning("The daily limit is used up. It resets tomorrow.")
+            else:
+                state.asked = state.get("asked", 0) + 1
+                try:
+                    with st.spinner("Thinking…"):
+                        reply = cfo.ask_live(
+                            asked, cfo.facts(s), provider, keys[provider],
+                            cfo.read_setting(st.secrets, cfo.PROVIDERS[provider]["model_key"]) or None,
+                        )
+                    st.markdown(reply["answer"])
+                    if reply["unsupported"]:
+                        st.warning("Check these numbers. The engine did not supply them: "
+                                   + ", ".join(reply["unsupported"]))
+                except cfo.CFOError as exc:
+                    st.error(str(exc))
+    else:
+        st.caption("Live answers from Claude or Kimi are built in but switched off on this copy.")
+
+elif view == "Board brief":
+    st.write("One page you can open on any device, print, or save as a PDF from your browser.")
+    t = blockers_table(cached_blockers(frame, plan, world, unsure, goal, seed, n_futures // 2))
+    page = board_brief(s, bands(runs["headcount"]), t.head(4), compare_table(), sample)
+    st.download_button("Download the brief", page, "workforce_plan_brief.html", "text/html",
+                       type="primary", key="brief")
+    st.markdown(f"**{verdict(s)}**  \n{one_line_why(s)}")
+    show(t.head(4))
+
+else:
+    here = Path(__file__).parent / "docs"
+    st.markdown((here / "METHOD.md").read_text(encoding="utf-8"))
+    with st.expander("What was tested against real companies"):
+        st.markdown((here / "BACKTEST.md").read_text(encoding="utf-8").replace("](../", f"]({GITHUB_REPO_URL}/blob/main/"))
+
+st.divider()
+st.caption(f"A planning aid, not a prediction about any person. [Code and method]({GITHUB_REPO_URL}).")

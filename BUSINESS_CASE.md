@@ -1,50 +1,33 @@
-# Business Case — Workforce Scenario Engine
+# Business case
 
-## Problem
+## The problem
 
-1. Headcount models are rebuilt as single-point estimates whenever Finance asks for a what-if. They rarely show a confidence band.
-2. Hiring plans are often unconstrained: a target such as "hire 120 in 90 days" can exceed recruiter capacity, but the gap is invisible until offers slip.
-3. Retention budgets are frequently allocated without an explicit save-rate and cost-of-vacancy calculation.
-4. Scenario planning is usually three hand-built cases rather than a searchable set of feasible plans.
+A leadership team approves 100 new seats. Nobody asks how many people the recruiting team can actually bring in, how many will resign meanwhile, or how long a notice period runs. The gap shows up two quarters later.
 
-The result is weak board confidence, vacancy cost, and regrettable attrition.
+## What this gives a leader
 
-## Solution: three engines, one simulator
+1. **An honest answer early.** "This plan reaches 540 people by December in 6 futures out of 10" is more useful than a single number that turns out wrong.
+2. **The real obstacle.** Approving more seats does nothing if recruiters are the limit. More recruiters do nothing if approvals are.
+3. **A trade-off in money.** The cheapest plan that is sure enough, set against what empty seats cost.
+4. **Better questions.** The CFO's hardest questions, before the meeting.
 
-**Engine 1 — Weibull survival attrition**
-- 12-month leave probability from Weibull survival, adjusted with documented Cox-style hazard ratios.
-- Factors: performance, tenure band, department, level, compa-ratio, promotion readiness.
-- Gender is not used.
-- Output: ranked flight risk, regrettable flag, retention ROI.
+## When to use it
 
-**Engine 2 — Talent supply chain**
-- Monthly hiring capacity = `floor(recruiters × reqs per recruiter × offer accept rate)`.
-- Unfilled demand carries forward as open backlog.
-- Cost of vacancy accrues while roles remain open.
-- Output: backlog trajectory, effective (ramped) headcount, annual payroll and monthly run-rate.
+- Annual headcount planning
+- Before promising a delivery date that depends on hiring
+- Before a round of cuts, to see the effect on those who stay
+- To decide whether a retention spend can pay for itself
 
-**Engine 3 — Pareto search + Monte Carlo**
-- Seeded Pareto trials over hires, attrition, promotion, inflation, and recruiters.
-- 1,000-run Monte Carlo with a P10/P50/P90 headcount fan.
-- Executive presets (Status Quo / Growth / Cost Optimization) plus a side-by-side comparison table.
+## When not to
 
-## Decision value
+- To decide anything about one person
+- As a forecast to be held to
+- With the default assumptions, for a real decision. Put in your own rates first.
 
-- See whether a plan is feasible before the hiring year starts.
-- Separate annual payroll (₹ Cr/yr) from monthly run-rate (₹ Cr/mo).
-- Replace a point estimate with a seeded fan chart.
-- Export the trajectory and comparison for a leadership review.
+## What makes it different
 
-## Differentiation
+Recruiting-capacity planners and headcount tools already exist, and some are very good. This one is small, open and free. It shows its assumptions, gives odds instead of a single number, and publishes where its own test failed.
 
-- Finance planning suites are typically deterministic and do not model recruiter throughput or survival attrition.
-- People-analytics tools are often descriptive rather than capacity-constrained simulators.
-- This project is HR-native, probabilistic, open source, and reproducible from a seed.
+## What would make it stronger
 
-## Built by
-
-Sanuj Krishnan, HR leader and Work Engineering builder. The product connects people strategy with auditable workforce math.
-
-## License
-
-MIT
+A year of one company's real history: start from last year's roster, run the year, compare with what happened. That test has not been done.
