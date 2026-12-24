@@ -1,81 +1,94 @@
-# 🧬 Workforce Scenario Engine v5.0
-### The first open-source workforce planner that models *whether your plan is actually possible*
+# Workforce Scenario Engine
 
-**Built by an HR leader (ex-Amazon, ex-AWS) for CHROs who are tired of Excel that lies.**
+**Can this hiring plan actually happen?** You say how many people you need and by when. The engine plays out the next 12 months hundreds of times and tells you how often your plan gets there, what is in the way, and the cheapest plan that would.
 
-[![Streamlit](https://img.shields.io/badge/Built_with-Streamlit-FF4B4B)]()
-[![Monte Carlo](https://img.shields.io/badge/Engine-Monte_Carlo_1000_runs-blue)]()
-[![License: MIT](https://img.shields.io/badge/License-MIT-green)]()
+Built by Sanuj Krishnan, an HR leader with 16+ years in the field.
 
-Live Demo: `sanoojcools-workforce-scenario-engine.streamlit.app` | Video: Coming soon
+[![CI](https://github.com/sanoojcools/workforce-scenario-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/sanoojcools/workforce-scenario-engine/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 
----
+**[Open the live demo](https://sanoojcools-workforce-scenario-engine-app-2lrssf.streamlit.app)**. It uses a made-up company of 500. If it is asleep, press the wake button and give it a minute.
 
-### Why this exists
-CHROs spend 2 days rebuilding headcount models every time Finance asks "what-if". The answer is a single-point estimate with no confidence interval. The board doesn't trust it.
+## Why
 
-Finance asks: "Can we actually hire 120 engineers in Bangalore in 90 days?"  
-HR answers: "We'll try."  
+Most headcount plans are a number in a spreadsheet. They assume approved seats become people. In practice a seat waits for approval, waits for a recruiter, waits out a notice period, and sometimes the person who accepted never turns up. Meanwhile others resign.
 
-**This engine answers: "No. You have 5 recruiters x 4 reqs x 75% accept = 15 hires/mo max. You will be 42 roles short, costing ₹3.2Cr in lost capacity. Here are 73 Pareto-optimal plans that *do* work."**
+This engine follows every seat through those steps.
 
-### 🆕 What v5.0 Adds (Features 1, 2, 5)
+## What it answers
 
-**Feature 1: Causal Survival + Retention ROI Optimizer**
-- Replaces flat 15% attrition with Weibull survival curves + Cox-style hazard ratios
-- Factors: compa-ratio, tenure peak (12-24mo), performance, Ready Now status, Sales/Ops risk, gender x tech interaction, **attrition cascade (contagion)**
-- Flags: `is_regrettable` (EE/GE + Ready Now), `compa_ratio`, `attrition_probability`
-- **Retention Budget Optimizer:** Set bonus (₹L) and P(prevent) uplift → Get Expected Saves, Cost, ROI, Net Saved CoV. Turns retention from gut feel to ROI math.
+| Question | Where |
+|---|---|
+| Will we reach the number, and how sure are we? | Headcount |
+| What is stopping us: recruiters, notice, dropouts, attrition, approvals? | What's in the way |
+| What is the cheapest plan that works? | Cheapest plan |
+| How do the options compare in the same futures? | Compare plans |
+| Which groups are likely to lose people, and is a retention spend worth it? | Where people leave |
+| What will the CFO ask me? | The CFO's questions |
+| What do I take to the board? | Board brief (one page) |
 
-**Feature 2: Talent Supply Chain + Cost of Vacancy**
-- Hiring as a constrained queue: `max_hires = recruiters * reqs/recruiter * offer_accept_rate`
-- Tracks `unfilled` roles, `effective_headcount` (ramped), and `CoV (Cost of Vacancy) = unfilled * revenue_per_FTE`
-- Red breach banner when capacity exceeded. Bar chart: Hired vs Unfilled per month.
-- Slider: `Revenue / FTE / Month (Lakhs)` — the number CFOs actually care about.
+## Try it in a minute
 
-**Feature 5: Pareto Frontier Autonomous Architect**
-- Instead of 3 fixed scenarios (Status Quo / Growth / Cost Opt), runs 50-500 autonomous trials
-- Multi-objective: Min Cost, Max Headcount, Min Risk% (High/Critical)
-- Non-dominated sorting → **Pareto Frontier** (black stars). Bubble color = Risk%
-- Output: Top 5 Pareto plans with hires, recruiters, attrition_mult, final HC, cost, unfilled, CoV. One-click apply.
+1. Open the demo. Read the sentence at the top.
+2. In the side panel, set recruiters to 2. Watch the chance fall.
+3. Choose **What's in the way**. Recruiters should now be at the top.
+4. Choose **Cheapest plan** and press **Find it**.
 
-### Core Capabilities (still there, now better)
-- **12-month Monte Carlo:** 1000 runs with fan charts P10/P50/P90 for headcount + cost + CoV
-- **Tornado Sensitivity:** What actually moves final HC and cost
-- **Restructuring Simulator:** Cut by LIFO/performance/cost/level with severance and break-even
-- **AI Co-pilot:** Tool-calling agent for what-if, dept deep-dive, optimize, restructuring
-- **Board Deck Mode:** 16:9 screenshot-ready charts
+## How far to trust it
 
-### 📊 Demo in 30 seconds
-1. Use demo 500 employees (synthetic, no PII)
-2. Set Recruiters = 2, see Headcount vs Capacity chart diverge + Unfilled stack rise
-3. Scroll to Retention ROI: Set Target = Critical Only, Bonus = 2L → See positive ROI
-4. Scroll to Pareto Frontier → Run Autonomous Search (200 trials) → See 73 optimal plans
+- **Tested on real numbers, for one input.** Using last year's attrition to plan next year missed by 4.4 points on average at Infosys, TCS, HCLTech and Wipro. The engine's 80% range held the real figure 13 times out of 17. It missed the 2022 boom and the 2024 slowdown. [Full result](docs/BACKTEST.md).
+- **Not tested on real numbers:** the headcount, cost and plan results. The best test is your own history.
+- **Assumptions are labelled.** Notice, dropouts, recruiter output and the worth of a seat are starting values to replace. [Method and assumptions](docs/METHOD.md).
+- **Groups only.** It never names a person or scores an individual, and never reads gender or age.
 
-### 🔧 Built With
-- Python + Streamlit + Plotly + Pandas + NumPy
-- No backend, no DB, no tracking. Privacy-first.
+## Your own data
 
-### 🚀 Run Locally
+Upload a CSV with these columns. Anything else in the file is dropped.
+
+| Column | Values |
+|---|---|
+| `level` | L3, L4, L5, L6, L7, L8 |
+| `department` | any text |
+| `tenure_months` | number |
+| `performance_rating` | LE (Low), ME (Meets), EE (Exceeds), GE (Greatly Exceeds) |
+| `salary_lakhs` | yearly pay in ₹ lakh |
+| `promotion_readiness` | Not Ready, Ready Now, Ready 1-2Y, Ready 2+Y |
+
+Please leave out names and IDs. See [SECURITY.md](SECURITY.md).
+
+## Run it yourself
+
 ```bash
-pip install streamlit plotly pandas numpy
+pip install -r requirements.txt
 streamlit run app.py
-# open http://localhost:8501
 ```
 
-### 📁 CSV Schema (optional upload)
-Required: `level, department, tenure_months, performance_rating, salary_lakhs, promotion_readiness`
-Optional: `age, gender, employee_id, revenue_per_fte_lakh`
-Demo generator includes `compa_ratio, is_regrettable, attrition_probability` automatically.
+Checks: `pip install -r requirements-dev.txt`, then `python -m pytest -q`.
 
-### 🧠 18 Assumptions Documented in App
-Now includes: survival baseline, Weibull tenure peak, compa-ratio <0.85 = +12% risk, cascade x1.4 if >2 exits in same dept same month, ramp productivity, CoV 2.5 months revenue, queueing for TA capacity.
+## Live AI answers (optional, off by default)
 
-### About Builder
-**Sanuj Krishnan** — 14+ yrs HR leadership at Amazon, AWS, Swvl, Trianz. Built this to bridge people strategy and data science.
+The CFO's questions are built from your results and need no AI. If you also want Claude or Kimi to answer typed questions, add this to your Streamlit secrets:
 
-### License
-MIT — Use, fork, commercialize. Star if useful.
+```toml
+AI_ENABLED = "true"
+ANTHROPIC_API_KEY = "..."   # and/or
+KIMI_API_KEY = "..."
+```
 
----
-**v5.0 Roadmap:** Feature 3 Promotion Chain Graph + Feature 4 Skills Ledger (Buy/Build/Borrow/Bot) coming next.
+Every visitor's question is billed to your key. The app allows 8 a visit and 100 a day, and the daily count restarts if the app restarts. Set a spending limit with the provider as well. The AI never calculates: it is given the totals, told to use only those, and any number it invents is flagged.
+
+## The code
+
+```
+app.py                  screens
+src/simulator.py        one possible year, seat by seat
+src/futures.py          many possible years
+src/plan_search.py      cheapest plan, obstacles, tornado
+src/attrition_model.py  risk pinned to the rate you enter
+src/people_risk.py      group risk and retention spend
+src/cfo.py              sceptical CFO
+src/brief.py            board brief
+src/backtest.py         test on published company figures
+```
+
+MIT licence.
